@@ -1,8 +1,8 @@
 # AlertFlow Kubernetes 应用清单 00：Namespace 与 ServiceAccount
 #
-# 只有 Go Backend 需要访问 Kubernetes API（单次 Get Deployment / StatefulSet），
+# 只有 Go Backend 需要访问 Kubernetes API（批量 List 工作负载，按需取证），
 # 因此只有它使用专属 ServiceAccount alertflow-go。
-# Java Integration、Python Main Agent、Frontend 使用 namespace 默认 ServiceAccount，
+# Python Agent、Frontend 使用 namespace 默认 ServiceAccount，
 # 并在 Deployment 中关闭自动挂载 token，不授予任何 Kubernetes API 权限。
 apiVersion: v1
 kind: Namespace

@@ -9,6 +9,8 @@ from alertflow_agent.mcp_client import MAX_RESPONSE_BYTES, MAX_RESULT_CHARS, Mcp
 from alertflow_agent.runtime import SystemClient, _mcp_catalog
 from alertflow_agent.workflow import ScriptedModel, run_diagnosis
 
+UPSTREAM = "http://alertflow:8080/internal/mcp/kubernetes"
+
 
 def response(request, result):
     body = json.loads(request.content)
@@ -40,14 +42,13 @@ async def test_catalog_initializes_notifies_paginates_and_preserves_model_schema
         if initialized is not None:
             return initialized
         if seen[-1]["params"].get("cursor") == "page-2":
-            return response(request, {"tools": [{"name": "other.search", "description": "search",
-                                                "inputSchema": {"type": "object", "required": ["query"],
-                                                                "properties": {"query": {"type": "string"}}}}]})
-        return response(request, {"tools": [{"name": "kubernetes.list_pods", "description": "pods", "inputSchema": schema}],
+            return response(request, {"tools": [{"name": "delete_pod", "inputSchema": {}},
+                                                {"name": "get_events", "description": "events", "inputSchema": schema}]})
+        return response(request, {"tools": [{"name": "list_pods", "description": "pods", "inputSchema": schema}],
                                   "nextCursor": "page-2"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mcp = McpClient("http://integration/mcp", "agent-token", http)
+        mcp = McpClient(UPSTREAM, "agent-token", http)
         tools = await mcp.list_tools()
         await mcp.list_tools()
     assert [item["method"] for item in seen[:4]] == ["initialize", "notifications/initialized", "tools/list", "tools/list"]
@@ -57,7 +58,7 @@ async def test_catalog_initializes_notifies_paginates_and_preserves_model_schema
         "type": "object", "additionalProperties": False,
         "properties": {"target_id": {"type": "string"}}, "required": ["target_id"],
     }
-    assert tools[1]["inputSchema"]["required"] == ["query"]
+    assert [item["name"] for item in tools] == ["kubernetes.list_pods", "kubernetes.get_events"]
     assert schema == original
 
 
@@ -72,7 +73,7 @@ async def test_preserves_all_text_content_and_readable_tool_errors():
                                               {"type": "text", "text": "第二段说明"}], "isError": is_error})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mcp = McpClient("http://integration/mcp", "token", http)
+        mcp = McpClient(UPSTREAM, "token", http)
         assert await mcp.call_tool("kubernetes.get_logs", {}) == "第一段现场\n第二段说明"
         is_error = True
         with pytest.raises(McpError) as caught:
@@ -98,7 +99,7 @@ async def test_protocol_failures_are_readable_and_never_successful_evidence(kind
         raise httpx.ConnectError("do not expose transport internals", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mcp = McpClient("http://integration/mcp", "token", http)
+        mcp = McpClient(UPSTREAM, "token", http)
         with pytest.raises(McpError) as caught:
             await mcp.call_tool("kubernetes.get_workloads", {})
     assert str(caught.value)
@@ -117,7 +118,7 @@ async def test_limits_response_and_result_sizes_explicitly():
         return response(request, {"content": [{"type": "text", "text": "x" * (MAX_RESULT_CHARS + 20)}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mcp = McpClient("http://integration/mcp", "token", http)
+        mcp = McpClient(UPSTREAM, "token", http)
         text = await mcp.call_tool("kubernetes.get_logs", {})
         assert text.startswith("x" * MAX_RESULT_CHARS)
         assert "已截断" in text
@@ -134,7 +135,7 @@ async def test_catalog_rejects_repeated_continuation_tokens():
         return response(request, {"tools": [], "nextCursor": "same-page"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mcp = McpClient("http://integration/mcp", "token", http)
+        mcp = McpClient(UPSTREAM, "token", http)
         with pytest.raises(McpError, match="分页游标"):
             await mcp.list_tools()
 
@@ -156,7 +157,7 @@ async def test_mcp_has_an_independent_four_request_concurrency_limit():
             active -= 1
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mcp = McpClient("http://integration/mcp", "token", http)
+        mcp = McpClient(UPSTREAM, "token", http)
         results = await asyncio.gather(*(mcp.call_tool("kubernetes.get_workloads", {}) for _ in range(8)))
     assert results == ["ok"] * 8
     assert peak == 4 and active == 0
@@ -174,7 +175,7 @@ async def test_timeout_includes_queue_wait_and_releases_slots():
         return response(request, {"content": [{"type": "text", "text": "recovered"}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mcp = McpClient("http://integration/mcp", "token", http, timeout=0.03)
+        mcp = McpClient(UPSTREAM, "token", http, timeout=0.03)
         results = await asyncio.gather(*(mcp.call_tool("kubernetes.get_workloads", {}) for _ in range(5)), return_exceptions=True)
         assert all(isinstance(item, McpError) and "超时" in str(item) for item in results)
         blocked = False
@@ -201,7 +202,7 @@ def state():
     }
 
 
-async def test_runtime_injects_trusted_context_and_keeps_other_provider_arguments():
+async def test_runtime_injects_trusted_context_and_refuses_unconfigured_provider():
     client = SystemClient(None, None)
     client.mcp = RecordingMcp()
     action = {"name": "kubernetes.list_pods", "arguments": {"target_id": "target-1", "_context": {
@@ -215,8 +216,7 @@ async def test_runtime_injects_trusted_context_and_keeps_other_provider_argument
     }}
     assert action == original
     result = await client.call_mcp(state(), {"name": "other.search", "arguments": {"query": "pool", "episode_id": "foreign"}})
-    assert not result["error"]
-    assert client.mcp.calls[-1][1] == {"query": "pool", "episode_id": "current-episode"}
+    assert result["error"] and len(client.mcp.calls) == 1
 
 
 async def test_runtime_rejects_unknown_tools_and_non_object_args_and_retains_tool_failures():

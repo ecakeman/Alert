@@ -20,7 +20,7 @@ async def read_artifact(conn, episode_id: str, artifact_type: str) -> dict | Non
     async with conn.cursor() as cur:
         await cur.execute(
             """
-            SELECT version, content_type, content_text, content_json, content_hash, execution_generation
+            SELECT version, content_type, content_text, content_json, content_hash, execution_generation, updated_by_task_id
             FROM cognitive.episode_artifacts
             WHERE episode_id=%s AND artifact_type=%s
             """,
@@ -36,6 +36,7 @@ async def read_artifact(conn, episode_id: str, artifact_type: str) -> dict | Non
         "content_json": row[3],
         "content_hash": row[4],
         "execution_generation": row[5],
+        "updated_by_task_id": str(row[6]) if row[6] else None,
     }
 
 
@@ -90,34 +91,39 @@ def investigation_round_marker(task_id: str, generation: int) -> str:
 
 
 def render_investigation(service_name: str, started_at: str, existing: str | None, task_id: str, generation: int,
-                         findings: str, understanding: str, questions: str) -> str:
+                         findings: str, understanding: str, questions: str, *, round_number: int) -> str:
     marker = investigation_round_marker(task_id, generation)
     if existing and marker in existing:
         return existing
     overview = f"# 故障概况\n\n- 服务：{service_name}\n- 开始时间：{started_at}\n"
-    if existing and "# 调查发现" in existing:
-        updated = existing.rstrip() + f"\n\n## 轮次\n\n{marker}\n\n{findings}\n"
+    section = f"## 第 {round_number} 轮\n\n{marker}\n\n{findings}\n\n"
+    if existing and "\n# 调查发现\n" in existing:
+        # 新轮次属于调查发现；追加到文末会被随后更新的“待确认问题”整个覆盖。
+        start = existing.index("\n# 调查发现\n") + len("\n# 调查发现\n")
+        end = existing.find("\n# ", start)
+        end = len(existing) if end < 0 else end
+        updated = existing[:end].rstrip() + "\n\n" + section + existing[end:].lstrip("\n")
         updated = _replace_section(updated, "阶段性认识", understanding)
         updated = _replace_section(updated, "待确认问题", questions)
         return updated
     return (
         f"{overview}\n"
-        f"# 调查发现\n\n## 轮次\n\n{marker}\n\n{findings}\n\n"
+        f"# 调查发现\n\n{section}"
         f"# 阶段性认识\n\n{understanding}\n\n"
         f"# 待确认问题\n\n{questions}\n"
     )
 
 
 def _replace_section(text: str, title: str, body: str) -> str:
-    heading = f"# {title}"
+    heading = f"\n# {title}\n"
     start = text.find(heading)
     if start < 0:
-        return text + f"\n{heading}\n\n{body}\n"
+        return text.rstrip() + f"\n{heading}\n{body}\n"
     rest = text[start + len(heading):]
     nxt = rest.find("\n# ")
     if nxt < 0:
-        return text[:start] + f"{heading}\n\n{body}\n"
-    return text[:start] + f"{heading}\n\n{body}\n" + rest[nxt + 1:]
+        return text[:start] + f"{heading}\n{body}\n"
+    return text[:start] + f"{heading}\n{body}\n" + rest[nxt:]
 
 
 def round_marker_hash(task_id: str, generation: int) -> str:

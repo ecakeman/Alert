@@ -5,7 +5,7 @@ import { fetchEpisode, fetchEpisodeArtifact, fetchEpisodeTimeline } from '../api
 import { errorMessage, isArtifactMissing } from '../api/client'
 import type {
   ArtifactType,
-  DiagnosisReport,
+  DiagnosisReport, DiagnosisEvidence,
   EpisodeArtifact,
   EpisodeTimeline,
   EpisodeView
@@ -64,6 +64,18 @@ const report = computed<DiagnosisReport | null>(() => {
 })
 
 const reportSummary = computed(() => (report.value?.summary ?? '').trim())
+const evidenceById = computed(() => new Map((report.value?.evidence ?? []).map(item => [item.id, item])))
+const claimLabels = { observation: '现场观察', hypothesis: '待验证判断', conclusion: '诊断结论' }
+function sourceLocation(source: DiagnosisEvidence) {
+  if (source.kind === 'document') {
+    const section = Array.isArray(source.section_path) ? source.section_path.join(' / ') : source.section_path
+    return [section, source.page != null ? `第 ${source.page} 页` : '', `文档 ${source.document_id}`, `版本 ${source.document_version_id}`, `片段 ${source.chunk_id}`].filter(Boolean).join(' · ')
+  }
+  return [source.observed_at ? formatDateTime(source.observed_at) : '', source.record_id || source.fd_id].filter(Boolean).join(' · ')
+}
+function claimSources(ids: string[]): DiagnosisEvidence[] {
+  return ids.map(id => evidenceById.value.get(id)).filter((item): item is DiagnosisEvidence => !!item)
+}
 const reportSections = computed(() => {
   const data = report.value
   if (!data) return []
@@ -135,7 +147,7 @@ const timelineEntries = computed<TimelineEntry[]>(() => {
       source: `应用 · ${event.event_kind || '事件上报'}`,
       title: event.health_status ? `应用状态 ${statusLabel(event.health_status)}` : '应用事件上报',
       detail: describePayload(event.payload),
-      tone: event.health_status === 'UNHEALTHY' ? 'danger' : 'neutral'
+      tone: event.health_status === 'ABNORMAL' ? 'danger' : 'neutral'
     })
   }
 
@@ -367,6 +379,18 @@ function episodeDurationText(): string {
                   </ul>
                 </div>
               </div>
+              <details v-if="report?.claims?.length" class="report-sources">
+                <summary>查看判断依据（{{ report.claims.length }}）</summary>
+                <div v-for="(claim, index) in report.claims" :key="index" class="report-claim">
+                  <b>{{ claimLabels[claim.kind] }}</b> · {{ claim.text }}
+                  <p>{{ claim.rationale }}</p>
+                  <blockquote v-for="source in claimSources(claim.evidence_ids)" :key="source.id">
+                    <strong>{{ source.label }}</strong>
+                    <small v-if="sourceLocation(source)">{{ sourceLocation(source) }}</small>
+                    <p>{{ source.excerpt }}</p>
+                  </blockquote>
+                </div>
+              </details>
             </div>
           </template>
           <template v-else-if="investigationInProgress">

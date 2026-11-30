@@ -1,33 +1,33 @@
-# Knowledge Agent 接入
+# 接入运维知识库
 
-Knowledge Agent 的代码在 `https://github.com/ecakeman/rag.git` 的 `long` 分支。AlertFlow 不复制 `rag/ai`。
+AlertFlow 自带已归档故障检索。需要引用操作手册、值班文档时，可额外启用独立的 Python Knowledge Agent。Compose 的 `knowledge` profile 使用 `ecakeman/rag` 固定提交 `a41981c6265018e5a203e9340b3800686a31a37b` 的源码和依赖。[镜像构建文件](../../deploy/knowledge/Dockerfile)修正一处 PostgreSQL JSONB 参数转换，使检索结果能持久化并返回给调用方；若更新上游后这条 SQL 已变化，构建会停止，提示重新核对。默认演练不需要下载该镜像。
 
-调用链：
+## 启动
 
-```text
-Main Agent unary InvokeAgent
-  → Java 按 invocation_id 幂等
-  → A2A message/send
-  → Knowledge Agent 检索图
-  → knowledge-retrieval-result-v1
+将 `deploy/.env.example` 复制为 `deploy/.env`，设置 `ALERTFLOW_KNOWLEDGE_ENABLED=true`、非空的 `KNOWLEDGE_A2A_TOKEN`。在仓库根目录运行：
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile knowledge up -d --build
 ```
 
-结果只有原文片段和来源字段。没有摘要、结论或进度事件。
+`db-init` 为可选服务建立单独的 `knowledge` 数据库并启用 vector 扩展；上传文件保存在 `knowledge-data`。也可将 `KNOWLEDGE_A2A_URL` 指向独立运行的兼容服务，只启动默认 Compose。若 Knowledge 不可达或返回不完整，诊断报告记录信息缺口，已有现场证据仍然可用。
 
-检索图保留 rewrite、router、decompose、retrieve、rerank、grade、sufficiency。没有模型密钥时，router 和 grade 不访问 LLM，retrieve 和 rerank 仍然执行。synthesize 和 verify 不在这条图上。
+若 Docker 构建器无法直接连接 GitHub，但宿主机可以访问，可在宿主机检出**同一提交**，通过 `ALERTFLOW_KNOWLEDGE_BUILD_CONTEXT` 指定其 `ai/` 目录，然后运行上述 Compose 命令：
 
-旧 `document` / `doc_chunk` 数据不迁移。`knowledge` 数据库和 `knowledge_app` 角色是空的，由 Knowledge Agent 自己建表。
+```bash
+src=$(mktemp -d)
+git -C "$src" init -q
+git -C "$src" fetch --depth=1 https://github.com/ecakeman/rag.git a41981c6265018e5a203e9340b3800686a31a37b
+git -C "$src" checkout --detach FETCH_HEAD
+export ALERTFLOW_KNOWLEDGE_BUILD_CONTEXT="$src/ai"
+```
 
-同一 caller 和 `invocationId` 重复请求返回已有结果。内容不同返回冲突。过期租约以及 `FAILED`、`TIMED_OUT`、`UNKNOWN` 可以重新领取。完成写入必须带上本次 `fencing_token`。
+## 请求和结果
 
-请求 DataPart 固定为 `schemaVersion`、`invocationId`、`skill`、`knowledgeSpaceIds`、`query`、`context`、`constraints.topK`、`constraints.requireCitations`。`query` 包含服务名和最多 4 条时间轴事实。`context.episodeSummary` 为空字符串，`knownFacts` 保留同样的事实。`topK` 缺省为 8，小于 1 或大于 32 时 Knowledge Agent 返回 400。`knowledgeSpaceIds` 为空时返回空 `results`，不扫描全库。检索只使用 `document.current_version_id` 指向的、状态为 `READY` 的版本。来源字段来自数据库；文档、版本、片段或标题缺失的命中不会补默认值。
+Python 读取配置地址下的 `/.well-known/agent-card.json`，验证服务声明了 `knowledge-retrieval`，然后向卡片中的同源 JSON-RPC 接口发送带 bearer token 的 `message/send`。每个诊断任务以固定 `invocationId` 重试。查询包含服务名、至多四项时间轴记录、知识空间 `operations-manual` 和最多八个结果的限制。
 
-Java 把本次调用的超时毫秒放进 `X-Knowledge-Timeout-Ms`。Knowledge Agent 的租约是该秒数加 15 秒，最短 45 秒，并用同样的截止时间限制检索。没有这个头时按 45 秒执行。请求 JSON 在计算幂等 hash 前按对象键递归排序。
+Python 接受 `knowledge-retrieval-result-v1` 返回的原文片段：每个命中都须有文档 ID、版本 ID、片段 ID、标题和内容。报告保存这些字段，在有页码或章节时一并显示。引用手册能提供排查线索；要把线索列为本次故障的已确认结论，还需要当前故障的时间轴或 MCP 现场证据。Knowledge 的 MCP 凭据没有 Kubernetes 工具权限。
 
-`KNOWLEDGE_A2A_TOKEN` 未设置或不匹配时，Knowledge Agent 拒绝 `message/send` 和管理接口。Agent Card 的 GET 不要求这个 token。`x-caller-agent` 只标识调用方。当前 gRPC 没有 TLS，只用于本地开发。
+## 本地演练
 
-Compose 里的 Knowledge Agent 固定到 rag `a41981c6265018e5a203e9340b3800686a31a37b`，image 和 Git context 使用同一个提交。容器内存上限是 768m，并设置 `KNOWLEDGE_AGENT_MODE=true`。升级时同时修改这两处。
-
-`KNOWLEDGE_UPLOAD_MAX_BYTES` 默认 33554432，`KNOWLEDGE_INGEST_MAX_ATTEMPTS` 默认 5。Compose 把这两个变量传给 Knowledge Agent，未设置时使用上述默认值。上传按 1MiB 分块。摄取达到尝试上限后不再重试。BM25 刷新失败不把已经 READY 的 Job 改回 PENDING。
-
-这些模式拆分、版本上传、任务 fencing、请求截止时间和镜像固定都没有在本轮运行。不能把它们看成已经通过测试。`retrieve_documents` 不带知识空间时返回空结果，A4 评测不再做全库检索。旧 `/ingest` 仍按 `doc_id` 写入，不接收版本号。这次没有运行测试、构建或 Compose。
+在独立 Compose 项目中运行 `COMPOSE_PROFILES=knowledge COMPOSE_PROJECT_NAME=alertflow-knowledge-drill bash deploy/e2e.sh`。此模式先向 Knowledge 上传一份 `orders-api` 运维手册并等到摄取完成。演练以故障报告中能找到同一份文档的 ID、片段和原文作为检索成功的依据。

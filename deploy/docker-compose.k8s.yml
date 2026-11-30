@@ -1,0 +1,15 @@
+# 仅在需要从 Compose 访问 Kubernetes 时与 docker-compose.yml 一同使用。
+services:
+  alertflow:
+    environment:
+      ALERTFLOW_K8S_ENABLED: "true"
+      ALERTFLOW_K8S_TARGETS_FILE: /etc/alertflow/kubernetes/targets.yaml
+      ALERTFLOW_K8S_KUBECONFIG: /etc/alertflow/kubernetes/kubeconfig
+      ALERTFLOW_K8S_CONTEXT: ${ALERTFLOW_K8S_CONTEXT:-}
+    volumes:
+      - type: bind
+        source: ${ALERTFLOW_K8S_CONFIG_DIR:-./kubernetes}
+        target: /etc/alertflow/kubernetes
+        read_only: true
+        bind:
+          create_host_path: false

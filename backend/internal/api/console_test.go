@@ -251,9 +251,10 @@ func TestEpisodeTimelineMonitorPointsEndpoint(t *testing.T) {
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil {
 		t.Fatalf("timeline %d %s", rec.Code, rec.Body.String())
 	}
-	// 起点之后暂无采样点时返回 [] 而不是 null。
-	if string(body["monitor_points"]) != "[]" {
-		t.Fatalf("empty monitor_points = %s", body["monitor_points"])
+	// 故障触发时已能展示达到阈值的采样。
+	var opening []system.EpisodeMonitorPoint
+	if err := json.Unmarshal(body["monitor_points"], &opening); err != nil || len(opening) != 1 || opening[0].ErrorClass != "upstream" {
+		t.Fatalf("opening monitor_points = %s", body["monitor_points"])
 	}
 	for _, key := range []string{"episode", "region1_projection", "monitor_start_point_seq", "region2_events", "region3_refs"} {
 		if _, ok := body[key]; !ok {
@@ -271,10 +272,10 @@ func TestEpisodeTimelineMonitorPointsEndpoint(t *testing.T) {
 	var resp struct {
 		MonitorPoints []system.EpisodeMonitorPoint `json:"monitor_points"`
 	}
-	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || len(resp.MonitorPoints) != 1 {
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || len(resp.MonitorPoints) != 2 {
 		t.Fatalf("timeline with points %d %s", rec.Code, rec.Body.String())
 	}
-	p := resp.MonitorPoints[0]
+	p := resp.MonitorPoints[1]
 	if p.TargetKey != "api" || p.TargetType != "HTTP" || p.CheckStatus != "FAILURE" ||
 		p.StatusClass != "5xx" || p.ErrorClass != "" || p.ObservedAt.IsZero() {
 		t.Fatalf("point = %+v", p)

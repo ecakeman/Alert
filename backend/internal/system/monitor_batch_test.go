@@ -143,7 +143,8 @@ func TestMonitorBatchCreatesOneInputVersionAndKeepsAllEvidenceVisible(t *testing
 	if err != nil || ep.ActiveTaskID == nil {
 		t.Fatalf("episode=%+v err=%v", ep, err)
 	}
-	records, err := s.QueryTimeline(ctx, *ep.ActiveTaskID, ep.EpisodeID, 1, 1, base, base.Add(time.Minute), refs.MonitorPointIDs, nil)
+	// 观测先于 Episode 创建，Agent 按通知精确读取时仍应得到整个触发批次。
+	records, err := s.QueryTimeline(ctx, *ep.ActiveTaskID, ep.EpisodeID, 1, 1, ep.StartedAt, ep.StartedAt.Add(time.Minute), refs.MonitorPointIDs, nil)
 	if err != nil || len(records) != 2 {
 		t.Fatalf("task evidence records=%d err=%v", len(records), err)
 	}

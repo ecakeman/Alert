@@ -30,6 +30,10 @@ async def connect(dsn: str | None = None):
 async def save_fault_document(conn, episode_id: str, service_id: str, investigation: str, report: dict, index: FaultSearchIndex) -> str:
     fd_id = stable_fd_id(episode_id)
     text = search_text(index.summary, index.symptoms, index.observations, index.diagnosis)
+    if index.hypotheses:
+        text += "\n待验证线索（尚未确认）：\n" + "\n".join(index.hypotheses) + "\n"
+    if index.unknowns:
+        text += "\n仍未确认：\n" + "\n".join(index.unknowns) + "\n"
     vector = embed(text)
     now = datetime.now(timezone.utc)
     async with conn.cursor() as cur:
@@ -121,6 +125,7 @@ async def search_faults(conn, service_id: str, query: str, top_k: int = 5) -> li
             "matched_content": text,
             "investigation_content": investigation,
             "diagnosis_report": report,
+            "search_index": index,
             "rrf": fused[str(fd_id)],
             "rerank": token_overlap(query, text or ""),
         })

@@ -273,5 +273,22 @@ export interface DiagnosisReport {
   hypotheses?: string[]
   unknowns?: string[]
   next_steps?: string[]
+  claims?: {kind: 'observation' | 'hypothesis' | 'conclusion'; text: string; rationale: string; evidence_ids: string[]}[]
+  evidence?: DiagnosisEvidence[]
   [key: string]: unknown
+}
+
+export interface DiagnosisEvidence {
+  id: string
+  kind: 'timeline' | 'mcp' | 'history' | 'document'
+  label: string
+  excerpt: string
+  record_id?: string
+  observed_at?: string
+  fd_id?: string
+  document_id?: string
+  document_version_id?: string
+  chunk_id?: string
+  section_path?: string | string[]
+  page?: number | string
 }

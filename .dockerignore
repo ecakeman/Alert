@@ -1,10 +1,11 @@
-# 构建上下文排除项（Go Backend 与 Java Integration 使用仓库根目录作为 context）
+# Go 镜像以仓库根目录为构建上下文。
 .git
 .venv
 **/.venv
 **/dist
 **/node_modules
-**/target
+deploy/.env
+deploy/kubernetes
 **/.pytest_cache
 **/__pycache__
 **/*.pyc

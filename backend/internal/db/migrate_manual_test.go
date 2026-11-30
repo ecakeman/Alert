@@ -3,7 +3,7 @@
 package db
 
 // 手工迁移冒烟测试：go test -tags manualmigration ./backend/internal/db -run TestManualMigrationDownUp -v
-// 该测试会把共享测试库回滚到 0 再升级，因此默认不参与 go test ./...。
+// 在专用测试实例上新建临时数据库，验证从零升级、完全回滚和再次升级。
 
 import (
 	"context"
@@ -11,29 +11,39 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/pressly/goose/v3"
 )
 
 func TestManualMigrationDownUp(t *testing.T) {
-	conn, err := sql.Open("pgx", "postgres://alertflow:alertflow@127.0.0.1:55433/alertflow?sslmode=disable")
+	const base = "postgres://alertflow:alertflow@127.0.0.1:55433/"
+	admin, err := sql.Open("pgx", base+"postgres?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	ctx := context.Background()
+	// LangGraph 管理自己的检查点表。完全回滚只在本测试创建的空库上执行。
+	name := "alertflow_migration_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := admin.ExecContext(ctx, "DROP DATABASE "+name); err != nil {
+			t.Errorf("remove test database: %v", err)
+		}
+	}()
+	conn, err := sql.Open("pgx", base+name+"?sslmode=disable")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	ctx := context.Background()
-	// 清空数据，避免 Down 重建唯一约束时撞到软删除留下的同名行。
-	if _, err := conn.ExecContext(ctx, `TRUNCATE
-		system.episode_input_versions, system.episode_artifact_refs, system.outbox_events,
-		system.agent_tasks, system.episode_app_events, system.application_event_receipts,
-		system.episodes, system.service_monitor_points, system.service_source_states,
-		system.service_monitor_target_states, system.service_monitor_targets, system.services,
-		cognitive.fault_documents, cognitive.episode_artifacts, cognitive.agent_task_receipts
-		CASCADE`); err != nil {
-		t.Fatal(err)
-	}
 	goose.SetBaseFS(migrations)
 	if err := goose.SetDialect("postgres"); err != nil {
 		t.Fatal(err)
+	}
+	if err := goose.Up(conn, "migrations"); err != nil {
+		t.Fatalf("initialize: %v", err)
 	}
 	if err := goose.DownTo(conn, "migrations", 0); err != nil {
 		t.Fatalf("down: %v", err)

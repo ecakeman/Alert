@@ -3,9 +3,6 @@ syntax = "proto3";
 package alertflow.agent.v1;
 
 option go_package = "github.com/ecakeman/alertflow/gen/agent/v1;agentv1";
-option java_multiple_files = true;
-option java_package = "com.alertflow.gen.agent.v1";
-option java_outer_classname = "AgentProto";
 
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/struct.proto";

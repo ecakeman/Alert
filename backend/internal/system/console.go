@@ -159,12 +159,13 @@ func (s *Store) CreateTarget(ctx context.Context, serviceID uuid.UUID, in Target
 		if err := lockService(ctx, tx, serviceID); err != nil {
 			return err
 		}
-		id, err := insertTarget(ctx, tx, serviceID, in, s.now())
+		now := s.now()
+		id, err := insertTarget(ctx, tx, serviceID, in, now)
 		if err != nil {
 			return err
 		}
 		tid = id
-		return nil
+		return reconcileMonitorTargets(ctx, tx, serviceID, now)
 	})
 	if err != nil {
 		return Target{}, err
@@ -238,14 +239,33 @@ func (s *Store) UpdateTarget(ctx context.Context, targetID uuid.UUID, in PatchTa
 		if err != nil {
 			return err
 		}
+		now := s.now()
 		_, err = tx.ExecContext(ctx, `
 			UPDATE system.service_monitor_targets
 			SET target_name=$2, address=$3, config=$4, interval_ms=$5, timeout_ms=$6,
 			    failure_threshold=$7, recovery_threshold=$8, is_required=$9, enabled=$10, updated_at=$11
 			WHERE target_id=$1 AND deleted_at IS NULL`,
 			targetID, t.TargetName, t.Address, t.Config, t.IntervalMS, t.TimeoutMS,
-			t.FailureThreshold, t.RecoveryThreshold, reqValue(t.Required), reqValue(t.Enabled), s.now())
-		return err
+			t.FailureThreshold, t.RecoveryThreshold, reqValue(t.Required), reqValue(t.Enabled), now)
+		if err != nil {
+			return err
+		}
+		rebound := cur.Address != t.Address
+		if t.TargetType == "KUBERNETES" && in.Config != nil {
+			old, oldErr := ParseKubernetesTargetConfig(cur.Config)
+			current, _ := ParseKubernetesTargetConfig(t.Config) // already validated above
+			rebound = oldErr != nil || old != current
+		}
+		if rebound || (!cur.Enabled && reqValue(t.Enabled)) {
+			// A different or newly resumed workload must earn its own health thresholds.
+			_, err = tx.ExecContext(ctx, `UPDATE system.service_monitor_target_states
+				SET status='UNKNOWN', consecutive_failures=0, consecutive_successes=0, updated_at=$2
+				WHERE target_id=$1`, targetID, now)
+			if err != nil {
+				return err
+			}
+		}
+		return reconcileMonitorTargets(ctx, tx, serviceID, now)
 	})
 	if err != nil {
 		return Target{}, uuid.Nil, err
@@ -265,14 +285,18 @@ func reqValue(v *bool) bool {
 func (s *Store) SoftDeleteTarget(ctx context.Context, targetID uuid.UUID) (uuid.UUID, error) {
 	now := s.now()
 	var serviceID uuid.UUID
-	err := s.DB.QueryRowContext(ctx, `
-		UPDATE system.service_monitor_targets
-		SET deleted_at=$2, enabled=FALSE, updated_at=$2
-		WHERE target_id=$1 AND deleted_at IS NULL
-		RETURNING service_id`, targetID, now).Scan(&serviceID)
-	if err == sql.ErrNoRows {
-		return uuid.Nil, errCode("TARGET_NOT_FOUND", "target not found", 404)
-	}
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, sid, err := lockTarget(ctx, tx, targetID)
+		if err != nil {
+			return err
+		}
+		serviceID = sid
+		if _, err := tx.ExecContext(ctx, `UPDATE system.service_monitor_targets
+			SET deleted_at=$2, enabled=FALSE, updated_at=$2 WHERE target_id=$1`, targetID, now); err != nil {
+			return err
+		}
+		return reconcileMonitorTargets(ctx, tx, serviceID, now)
+	})
 	return serviceID, err
 }
 
@@ -280,7 +304,18 @@ func (s *Store) SoftDeleteTarget(ctx context.Context, targetID uuid.UUID) (uuid.
 func lockTarget(ctx context.Context, tx *sql.Tx, targetID uuid.UUID) (Target, uuid.UUID, error) {
 	var t Target
 	var serviceID uuid.UUID
-	err := tx.QueryRowContext(ctx, `
+	// Match the lock order of sampling, manifest synchronization and task completion.
+	err := tx.QueryRowContext(ctx, `SELECT s.service_id FROM system.services s
+		JOIN system.service_monitor_targets t ON t.service_id=s.service_id
+		WHERE t.target_id=$1 AND t.deleted_at IS NULL AND s.deleted_at IS NULL
+		FOR UPDATE OF s`, targetID).Scan(&serviceID)
+	if err == sql.ErrNoRows {
+		return Target{}, uuid.Nil, errCode("TARGET_NOT_FOUND", "target not found", 404)
+	}
+	if err != nil {
+		return Target{}, uuid.Nil, err
+	}
+	err = tx.QueryRowContext(ctx, `
 		SELECT t.service_id, t.target_key, t.target_name, t.target_type, t.address, t.config,
 		       t.interval_ms, t.timeout_ms, t.failure_threshold, t.recovery_threshold,
 		       t.is_required, t.enabled

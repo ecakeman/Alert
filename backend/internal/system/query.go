@@ -136,13 +136,14 @@ func (s *Store) EpisodeTimeline(ctx context.Context, episodeID uuid.UUID) (map[s
 		return nil, err
 	}
 	var proj []byte
-	var start sql.NullInt64
+	var start, end sql.NullInt64
 	if err := s.DB.QueryRowContext(ctx, `
-		SELECT current_monitor_projection, monitor_start_point_seq FROM system.episodes WHERE episode_id=$1`,
-		episodeID).Scan(&proj, &start); err != nil {
+		SELECT current_monitor_projection, monitor_start_point_seq,
+		       CASE WHEN resolution_pending OR status IN ('RESOLVED', 'ARCHIVED') THEN COALESCE(monitor_point_watermark, 0) END
+		FROM system.episodes WHERE episode_id=$1`, episodeID).Scan(&proj, &start, &end); err != nil {
 		return nil, err
 	}
-	points, err := s.episodeMonitorPoints(ctx, ep.ServiceID, start.Int64)
+	points, err := s.episodeMonitorPoints(ctx, ep.ServiceID, firstMonitorSeq(ep.StartedBy, start), end)
 	if err != nil {
 		return nil, err
 	}
@@ -201,9 +202,17 @@ func (s *Store) EpisodeTimeline(ctx context.Context, episodeID uuid.UUID) (map[s
 	}, refRows.Err()
 }
 
-// episodeMonitorPoints 返回 Episode 起点之后最近 200 条监控采样点，按 point_seq 升序。
+func firstMonitorSeq(startedBy string, start sql.NullInt64) int64 {
+	// 应用开局保存上一条采样的序号；监控开局保存触发批次的第一条采样。
+	if startedBy == SourceApp && start.Valid {
+		return start.Int64 + 1
+	}
+	return start.Int64
+}
+
+// episodeMonitorPoints 返回 Episode 边界内最近 200 条监控采样点，按 point_seq 升序。
 // 目标即使已软删除也保留采样点（LEFT JOIN 不过滤 deleted_at）。
-func (s *Store) episodeMonitorPoints(ctx context.Context, serviceID uuid.UUID, startSeq int64) ([]EpisodeMonitorPoint, error) {
+func (s *Store) episodeMonitorPoints(ctx context.Context, serviceID uuid.UUID, firstSeq int64, end sql.NullInt64) ([]EpisodeMonitorPoint, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT p.point_seq, p.target_id, COALESCE(t.target_key,''), COALESCE(t.target_type,''),
 		       p.observed_at, p.check_status,
@@ -211,9 +220,9 @@ func (s *Store) episodeMonitorPoints(ctx context.Context, serviceID uuid.UUID, s
 		       COALESCE(p.diagnostic_fields->>'error_class','')
 		FROM system.service_monitor_points p
 		LEFT JOIN system.service_monitor_targets t ON t.target_id=p.target_id
-		WHERE p.service_id=$1 AND p.point_seq > $2
+		WHERE p.service_id=$1 AND p.point_seq >= $2 AND ($3::bigint IS NULL OR p.point_seq <= $3)
 		ORDER BY p.point_seq DESC
-		LIMIT 200`, serviceID, startSeq)
+		LIMIT 200`, serviceID, firstSeq, end)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +258,7 @@ type InputSnapshot struct {
 	PointWatermark sql.NullInt64
 	EventWatermark sql.NullInt64
 	StartedAt      time.Time
+	StartedBy      string
 	MonitorStart   sql.NullInt64
 	Generation     int64
 	TaskType       string
@@ -260,7 +270,7 @@ func (s *Store) EpisodeInput(ctx context.Context, taskID, episodeID uuid.UUID, v
 	var snap InputSnapshot
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT e.episode_id, e.service_id, sv.name, v.input_version, v.input_hash, v.monitor_projection,
-		       v.monitor_point_watermark, v.app_event_watermark, e.started_at, e.monitor_start_point_seq,
+		       v.monitor_point_watermark, v.app_event_watermark, e.started_at, e.started_by, e.monitor_start_point_seq,
 		       t.execution_generation, t.task_type, t.input_version_from, t.input_version_to
 		FROM system.agent_tasks t
 		JOIN system.episodes e ON e.episode_id=t.episode_id
@@ -270,7 +280,7 @@ func (s *Store) EpisodeInput(ctx context.Context, taskID, episodeID uuid.UUID, v
 		  AND t.task_type='DIAGNOSIS' AND t.input_version_to=$4`,
 		taskID, episodeID, generation, version).Scan(
 		&snap.EpisodeID, &snap.ServiceID, &snap.ServiceName, &snap.InputVersion, &snap.InputHash, &snap.Projection,
-		&snap.PointWatermark, &snap.EventWatermark, &snap.StartedAt, &snap.MonitorStart,
+		&snap.PointWatermark, &snap.EventWatermark, &snap.StartedAt, &snap.StartedBy, &snap.MonitorStart,
 		&snap.Generation, &snap.TaskType, &snap.VersionFrom, &snap.VersionTo)
 	if err == sql.ErrNoRows {
 		return InputSnapshot{}, errCode("INPUT_NOT_VISIBLE", "input version is outside this task", 409)
@@ -278,7 +288,7 @@ func (s *Store) EpisodeInput(ctx context.Context, taskID, episodeID uuid.UUID, v
 	return snap, err
 }
 
-// QueryTimeline 只返回该任务 input_version_to 水位以内的记录。
+// QueryTimeline 在冻结水位内精确读取引用；未指定引用时才按事件时间浏览。
 func (s *Store) QueryTimeline(ctx context.Context, taskID, episodeID uuid.UUID, version, generation int64, start, end time.Time, pointIDs, eventIDs []string) ([]TimelineRecord, error) {
 	snap, err := s.EpisodeInput(ctx, taskID, episodeID, version, generation)
 	if err != nil {
@@ -287,19 +297,24 @@ func (s *Store) QueryTimeline(ctx context.Context, taskID, episodeID uuid.UUID, 
 	if !end.After(start) {
 		return nil, errCode("VALIDATION", "end_time must be after start_time", 400)
 	}
+	// 告警实际发生时间通常早于 Episode 创建时间，不能用后者过滤明确引用的开局证据。
+	exact := len(pointIDs) > 0 || len(eventIDs) > 0
 	var records []TimelineRecord
 	pointQuery := `
 		SELECT point_id::text, observed_at, received_at, check_status, raw_result, diagnostic_fields
 		FROM system.service_monitor_points
 		WHERE service_id=$1
-		  AND point_seq >= COALESCE($2::bigint, 0)
-		  AND ($3::bigint IS NULL OR point_seq <= $3)
-		  AND observed_at >= $4 AND observed_at <= $5`
-	args := []any{snap.ServiceID, snap.MonitorStart, snap.PointWatermark, start, end}
-	if len(pointIDs) > 0 {
-		pointQuery += ` AND point_id::text = ANY($6)`
+		  AND point_seq >= $2
+		  AND point_seq <= $3`
+	args := []any{snap.ServiceID, firstMonitorSeq(snap.StartedBy, snap.MonitorStart), snap.PointWatermark}
+	if exact {
+		pointQuery += ` AND point_id::text = ANY($4::text[])`
 		args = append(args, pointIDs)
+	} else {
+		pointQuery += ` AND observed_at BETWEEN $4 AND $5`
+		args = append(args, start, end)
 	}
+	pointQuery += ` ORDER BY point_seq`
 	rows, err := s.DB.QueryContext(ctx, pointQuery, args...)
 	if err != nil {
 		return nil, err
@@ -318,17 +333,23 @@ func (s *Store) QueryTimeline(ctx context.Context, taskID, episodeID uuid.UUID, 
 		records = append(records, rec)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	eventQuery := `
 		SELECT event_record_id::text, event_time, received_at, event_kind, COALESCE(health_status,''), payload
 		FROM system.episode_app_events
 		WHERE episode_id=$1
-		  AND ($2::bigint IS NULL OR event_seq <= $2)
-		  AND event_time >= $3 AND event_time <= $4`
-	eargs := []any{episodeID, snap.EventWatermark, start, end}
-	if len(eventIDs) > 0 {
-		eventQuery += ` AND event_record_id::text = ANY($5)`
+		  AND event_seq <= $2`
+	eargs := []any{episodeID, snap.EventWatermark}
+	if exact {
+		eventQuery += ` AND event_record_id::text = ANY($3::text[])`
 		eargs = append(eargs, eventIDs)
+	} else {
+		eventQuery += ` AND event_time BETWEEN $3 AND $4`
+		eargs = append(eargs, start, end)
 	}
+	eventQuery += ` ORDER BY event_seq`
 	erows, err := s.DB.QueryContext(ctx, eventQuery, eargs...)
 	if err != nil {
 		return nil, err

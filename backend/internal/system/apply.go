@@ -97,7 +97,7 @@ func (s *Store) ApplyMonitorSamples(ctx context.Context, samples []MonitorSample
 				out.PointID = pointID
 			}
 		}
-		nextMonitor, err := aggregateMonitor(ctx, tx, serviceID, prevMonitor)
+		nextMonitor, err := aggregateMonitor(ctx, tx, serviceID)
 		if err != nil {
 			return err
 		}
@@ -131,7 +131,7 @@ func (s *Store) ApplyMonitorSamples(ctx context.Context, samples []MonitorSample
 		if ep == nil {
 			return nil
 		}
-		open := nextMonitor == StatusAbnormal || (prevMonitor == StatusAbnormal && nextMonitor == StatusNormal)
+		open := nextMonitor == StatusAbnormal || (prevMonitor != StatusNormal && nextMonitor == StatusNormal)
 		var changedIDs []string
 		if open {
 			proj, err := loadProjection(ctx, tx, serviceID)
@@ -462,42 +462,34 @@ func setSourceStatus(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, sourc
 	return err
 }
 
-// aggregateMonitor 按 ANY_REQUIRED：任一必需目标异常即异常，全部必需目标正常才正常，否则保持原状态。
-func aggregateMonitor(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, previous string) (string, error) {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT st.status
+// 每个目标的状态已应用阈值；服务不能沿用旧范围的 NORMAL 来代替新目标的确认。
+func aggregateMonitor(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID) (string, error) {
+	var status string
+	err := tx.QueryRowContext(ctx, `
+		SELECT CASE WHEN bool_or(st.status='ABNORMAL') THEN 'ABNORMAL'
+		            WHEN bool_and(st.status='NORMAL') THEN 'NORMAL'
+		            ELSE 'UNKNOWN' END
 		FROM system.service_monitor_targets t
 		JOIN system.service_monitor_target_states st ON st.target_id=t.target_id
-		WHERE t.service_id=$1 AND t.enabled AND t.is_required`, serviceID)
+		WHERE t.service_id=$1 AND t.enabled AND t.is_required AND t.deleted_at IS NULL`, serviceID).Scan(&status)
+	return status, err
+}
+
+// 调用方先锁住服务；清单/控制台改动和应用上报、最终诊断回调按同一顺序生效。
+func reconcileMonitorTargets(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, now time.Time) error {
+	status, err := aggregateMonitor(ctx, tx, serviceID)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer rows.Close()
-	n := 0
-	normal := 0
-	for rows.Next() {
-		var st string
-		if err := rows.Scan(&st); err != nil {
-			return "", err
-		}
-		n++
-		if st == StatusAbnormal {
-			return StatusAbnormal, nil
-		}
-		if st == StatusNormal {
-			normal++
-		}
+	if err := setSourceStatus(ctx, tx, serviceID, SourceMonitor, status, now); err != nil {
+		return err
 	}
-	if err := rows.Err(); err != nil {
-		return "", err
+	if status != StatusNormal {
+		_, err = tx.ExecContext(ctx, `UPDATE system.episodes
+			SET resolution_pending=FALSE, resolution_pending_at=NULL, final_input_version=NULL, updated_at=$2
+			WHERE service_id=$1 AND status='ACTIVE' AND resolution_pending`, serviceID, now)
 	}
-	if n > 0 && normal == n {
-		return StatusNormal, nil
-	}
-	if previous == "" {
-		return StatusUnknown, nil
-	}
-	return previous, nil
+	return err
 }
 
 func lockActiveEpisode(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID) (*episodeRow, error) {

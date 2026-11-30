@@ -1450,6 +1450,25 @@ a.summary-item:hover .summary-label {
   word-break: break-word;
 }
 
+.report-sources {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--af-line-soft);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.report-sources summary { cursor: pointer; color: var(--af-accent); }
+.report-claim { margin-top: 12px; }
+.report-claim p { margin: 2px 0; white-space: pre-wrap; }
+.report-claim blockquote {
+  margin: 6px 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--af-line-soft);
+  color: var(--af-text-secondary);
+}
+.report-claim small { display: block; }
+
 .investigating {
   display: flex;
   align-items: flex-start;

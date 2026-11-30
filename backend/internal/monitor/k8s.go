@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 // K8sObserver 按资源类型和超时批量 List 工作负载。
@@ -26,9 +27,9 @@ type K8sObserver struct {
 	initErr   error
 }
 
-// NewK8sObserver 初始化集群内客户端。启用但无法访问集群时保留错误，
+// NewK8sObserver 使用明确配置的 kubeconfig 或集群内 ServiceAccount。初始化失败时保留错误，
 // 采样会返回观察器错误而不是伪造业务故障。
-func NewK8sObserver(enabled bool, namespace string, log *slog.Logger) *K8sObserver {
+func NewK8sObserver(enabled bool, namespace, kubeconfig, kubeContext string, log *slog.Logger) *K8sObserver {
 	if !enabled {
 		return nil
 	}
@@ -36,24 +37,32 @@ func NewK8sObserver(enabled bool, namespace string, log *slog.Logger) *K8sObserv
 		namespace = "default"
 	}
 	o := &K8sObserver{namespace: namespace}
-	cfg, err := rest.InClusterConfig()
-	if err != nil {
-		o.initErr = fmt.Errorf("in-cluster config: %w", err)
-		if log != nil {
-			log.Error("kubernetes observer unavailable", "namespace", namespace, "err", err)
-		}
-		return o
+	cfg, err := observerConfig(kubeconfig, kubeContext)
+	if err == nil {
+		o.client, err = kubernetes.NewForConfig(cfg)
 	}
-	client, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		o.initErr = fmt.Errorf("kubernetes client: %w", err)
 		if log != nil {
 			log.Error("kubernetes observer unavailable", "namespace", namespace, "err", err)
 		}
-		return o
 	}
-	o.client = client
 	return o
+}
+
+func observerConfig(path, kubeContext string) (*rest.Config, error) {
+	if path == "" {
+		if kubeContext != "" {
+			return nil, fmt.Errorf("ALERTFLOW_K8S_CONTEXT requires ALERTFLOW_K8S_KUBECONFIG")
+		}
+		return rest.InClusterConfig()
+	}
+	rules := &clientcmd.ClientConfigLoadingRules{ExplicitPath: path}
+	raw, err := rules.Load()
+	if err != nil {
+		return nil, err
+	}
+	return clientcmd.NewNonInteractiveClientConfig(*raw, kubeContext, &clientcmd.ConfigOverrides{}, rules).ClientConfig()
 }
 
 // KubernetesClient 供只读诊断工具复用观察器的集群身份和命名空间。
@@ -135,6 +144,10 @@ func (o *K8sObserver) ProbeBatch(ctx context.Context, targets []system.DueTarget
 		cfg, err := system.ParseKubernetesTargetConfig(target.Config)
 		if err != nil {
 			results[i].Err = fmt.Errorf("invalid kubernetes target config: %w", err)
+			continue
+		}
+		if cfg.Namespace != "" && cfg.Namespace != o.namespace {
+			results[i].Err = fmt.Errorf("target namespace %s is outside the configured namespace %s", cfg.Namespace, o.namespace)
 			continue
 		}
 		configs[i] = cfg

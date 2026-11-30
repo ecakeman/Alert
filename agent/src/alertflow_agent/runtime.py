@@ -17,8 +17,9 @@ from alertflow_agent.artifacts import read_artifact
 from alertflow_agent.fd import connect, fault_content_hash, save_fault_document, search_faults
 from alertflow_agent.gen.alertflow.agent.v1 import agent_pb2, agent_pb2_grpc
 from alertflow_agent.http_app import create_app
-from alertflow_agent.invocation import AgentInvocationClient
-from alertflow_agent.mcp_client import McpClient, bounded_text
+from alertflow_agent.invocation import KnowledgeClient
+from alertflow_agent.mcp_client import MCP_TOOL_NAMES, McpClient, bounded_text
+from alertflow_agent.mcp_gateway import McpGateway
 from alertflow_agent.receipts import accept_task, advisory_lock, advisory_unlock, mark_finished, mark_running, unfinished
 from alertflow_agent.workflow import ArchiveModel, model_from_env, run_archive, run_diagnosis
 
@@ -70,22 +71,18 @@ class SystemClient:
         try:
             if self.mcp is None:
                 raise ValueError("MCP Gateway 未配置")
-            if not isinstance(name, str) or not any(
+            if not isinstance(name, str) or name not in MCP_TOOL_NAMES or not any(
                     isinstance(tool, dict) and tool.get("name") == name for tool in state.get("mcp_tools") or []):
                 raise ValueError("只能调用本轮工具目录中的工具")
             arguments = action.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise ValueError("工具 arguments 必须是对象")
             arguments = copy.deepcopy(arguments)
-            if name.startswith("kubernetes."):
-                arguments["_context"] = {
-                    "task_id": state["task_id"], "episode_id": state["episode_id"],
-                    "execution_generation": int(state["execution_generation"]),
-                    "input_version": int(state["input_version_to"]),
-                }
-            else:
-                # 保留原 provider 的 episode_id 参数，同时允许按 schema 传其他参数。
-                arguments["episode_id"] = state["episode_id"]
+            arguments["_context"] = {
+                "task_id": state["task_id"], "episode_id": state["episode_id"],
+                "execution_generation": int(state["execution_generation"]),
+                "input_version": int(state["input_version_to"]),
+            }
             text = await self.mcp.call_tool(name, arguments)
             return {"name": name, "text": bounded_text(text), "error": False}
         except Exception as exc:
@@ -210,11 +207,15 @@ class AgentRuntime:
         await self._open_checkpointer()
         self.queue = asyncio.Queue(maxsize=self.queue_capacity)
         self.channel = grpc.aio.insecure_channel(self.go_target)
-        self.knowledge_enabled = os.environ.get("ALERTFLOW_KNOWLEDGE_ENABLED", "") == "true"
-        self.invocation_client = AgentInvocationClient(self.channel) if self.knowledge_enabled else None
-        mcp_endpoint = os.environ.get("ALERTFLOW_MCP_ENDPOINT", "")
-        mcp_token = os.environ.get("ALERTFLOW_MCP_TOKEN", "")
+        self.knowledge_enabled = os.environ.get("ALERTFLOW_KNOWLEDGE_ENABLED", "").lower() == "true"
+        self.invocation_client = KnowledgeClient(os.environ.get("KNOWLEDGE_A2A_URL", ""),
+                                                 os.environ.get("KNOWLEDGE_A2A_TOKEN", ""),
+                                                 self.http_client) if self.knowledge_enabled else None
+        mcp_endpoint = os.environ.get("ALERTFLOW_K8S_MCP_ENDPOINT", "")
+        mcp_token = os.environ.get("ALERTFLOW_K8S_MCP_TOKEN", "")
         self.mcp_client = McpClient(mcp_endpoint, mcp_token, self.http_client) if mcp_endpoint and mcp_token else None
+        self.mcp_gateway = McpGateway(self.mcp_client, os.environ.get("ALERTFLOW_MAIN_MCP_TOKEN", ""),
+                                      os.environ.get("KNOWLEDGE_AGENT_MCP_TOKEN", ""))
         for _ in range(self.max_concurrent):
             self.workers.append(asyncio.create_task(self._worker()))
         self.workers_started = True

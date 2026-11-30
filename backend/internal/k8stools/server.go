@@ -227,6 +227,11 @@ func (s *Server) call(ctx context.Context, name string, raw json.RawMessage) (an
 	if err != nil {
 		return nil, fail("TASK_NOT_VISIBLE", "The diagnosis task or execution generation is no longer authorized")
 	}
+	for _, t := range targets {
+		if t.Config.Namespace != "" && t.Config.Namespace != s.namespace {
+			return nil, fail("NAMESPACE_MISMATCH", "The service has a target outside the configured Kubernetes namespace")
+		}
+	}
 	if len(targets) > maxItems {
 		return nil, fail("RESULT_LIMIT", "Too many configured Kubernetes targets")
 	}

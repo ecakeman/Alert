@@ -1,0 +1,57 @@
+# 本地运行验收
+
+本次验收在 WSL 和 Docker Compose 中进行。Go、Python、Vue、PostgreSQL、Kafka、Redis 和 HTTP 故障服务均实际运行。模型密钥留空，Python 使用 `ScriptedModel`；Kubernetes 仅用模拟 API 验证。这里的结果用于判断项目能否运行、事件能否正确归档、证据能否回查，不衡量模型的诊断质量。
+
+## 复现
+
+从仓库根目录执行。两条命令各用一个 Compose 项目和一组宿主机端口；演练脚本会写入服务、故障记录和文档，应使用专用项目。
+
+```bash
+COMPOSE_PROJECT_NAME=alertflow-check FRONTEND_PORT=13140 API_PORT=18080 FAULT_PORT=18081 \
+  ALERTFLOW_LLM_API_KEY= bash deploy/e2e.sh
+
+COMPOSE_PROJECT_NAME=alertflow-knowledge-check COMPOSE_PROFILES=knowledge \
+  FRONTEND_PORT=13141 API_PORT=18140 FAULT_PORT=18141 \
+  ALERTFLOW_LLM_API_KEY= bash deploy/e2e.sh
+```
+
+端口有占用时换成空闲端口。可选知识服务需要从固定提交获取源码；本机 Docker 构建器直连 GitHub 时遇到 TLS 中断，因此用宿主机取得同一提交，再按[知识服务指南](../design/knowledge-agent-integration.md)设置 `ALERTFLOW_KNOWLEDGE_BUILD_CONTEXT`。
+
+## 本次运行结果
+
+下表是最终镜像的两次运行。默认演练的触发采样发生在 `2026-11-30T16:24:44.344836Z`。这些 ID 来自本次数据库；重新运行会生成新的 ID。
+
+| | 默认 Compose | 开启 Knowledge |
+|---|---|---|
+| 归档 Episode | `1cef54bc-c56f-4994-9beb-99f50213ec19` | `b25ba3c1-150b-45b4-9a12-3a44c185a24d` |
+| 首轮引用的 HTTP `500/down` 采样 | `667dbd15-5550-4b9d-978b-fcd6757527bc` | `76a9aa58-9c3a-45c1-a9fb-53e439c4edd9` |
+| 最终状态 | `APP=NORMAL`，`MONITOR=NORMAL`，`ARCHIVED` | `APP=NORMAL`，`MONITOR=NORMAL`，`ARCHIVED` |
+| 当前、已处理、最终输入版本 | `5 / 5 / 5` | `5 / 5 / 5` |
+| 调查记录 / 报告版本 | `5 / 5` | `4 / 4`（共四批诊断） |
+| 报告内容 | 6 条判断，6 项来源 | 6 条判断，6 项来源；一条待验证判断引用了手册 `document:1/1/2`（文档 / 版本 / 片段） |
+| 可检索的故障文档 | `92e43725-4e72-5fa7-88d3-a9bba1d9d070`，一条 `READY` 回执 | `4099e786-067a-5fe8-acce-4e0ccdb8b3c3`，一条 `READY` 回执 |
+
+浏览器中打开默认 Episode，展开「查看判断依据」可看到 HTTP 状态码和上报原文；在「调查记录」第 1 轮可找到表中的失败采样。归档后的时间轴止于本事件的恢复采样。可选知识报告引用的原文含 `inspect checkout timeouts and pool waiters before changing pool size`，与上传的手册一致。
+
+## 检查了什么
+
+| 操作 | 通过条件 |
+|---|---|
+| 让真实 HTTP 目标持续返回 `500` | 连续三个失败后，应用尚未上报异常，监控已独立开启唯一活动 Episode。首轮调查能引用这次故障的失败采样 |
+| 应用提交 `DIAGNOSTIC_INFO` | 连接池耗尽和等待超时的信息进入同一 Episode，可在调查记录、诊断报告中查看原文 |
+| 先恢复 HTTP，再上报应用 `NORMAL` | 监控恢复、应用仍为 `UNKNOWN` 时事件保持 `ACTIVE`；双侧 `NORMAL` 且最终输入处理完成后才归档 |
+| 从前端查询归档结果 | 两个产物都可读；判断带理由和可展开的原始依据；故障文档可以检索，且只有一条 `READY` 回执 |
+| 开启 Knowledge 并先上传手册 | 至少一条判断引用本次上传文档的 ID、版本、片段 ID 和原文。手册被列为待核对线索 |
+
+## 自动化检查
+
+Go 和 Python 的数据库测试使用独立的 PostgreSQL/pgvector 测试库 `127.0.0.1:55433/alertflow`，会清空该库的数据。以下命令在仓库根目录依次运行，Python 已安装 `agent/` 项目的开发依赖：
+
+```bash
+go test -count=1 ./...
+agent/.venv/bin/python -m pytest -q agent/tests
+go test -count=1 -tags mcp_smoke ./backend/internal/k8stools -run TestPythonGatewayAgainstKubernetesAPI
+go test -count=1 -tags manualmigration ./backend/internal/db -run TestManualMigrationDownUp
+```
+
+Go 默认测试通过 87 项（含子测试），Python 通过 43 项。额外的跨进程测试启动真实 Python MCP 入口和 Go 工具服务，用本地 HTTP 服务代替 Kubernetes API Server，验证了工作负载与 Pod 的归属、日志范围和过期任务的拒绝行为。迁移测试用独立的临时数据库，从零升级、回滚至零并再次升级均通过。Kubernetes 部署清单仅作静态校验，未部署至真实集群。

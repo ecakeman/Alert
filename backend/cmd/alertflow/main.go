@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,13 +46,11 @@ func main() {
 	}
 	root, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	// Kubernetes 观察器默认关闭；启用但集群不可用时只记录错误，采样返回观察器错误。
-	k8sEnabled, parseErr := strconv.ParseBool(env("ALERTFLOW_K8S_ENABLED", "false"))
-	if parseErr != nil {
-		log.Warn("invalid ALERTFLOW_K8S_ENABLED, kubernetes monitoring disabled", "value", os.Getenv("ALERTFLOW_K8S_ENABLED"))
-		k8sEnabled = false
+	k8sObserver, err := configureKubernetes(root, store, log)
+	if err != nil {
+		log.Error("kubernetes configuration", "err", err)
+		os.Exit(1)
 	}
-	k8sObserver := monitor.NewK8sObserver(k8sEnabled, env("ALERTFLOW_K8S_NAMESPACE", "default"), log)
 	go monitor.Run(root, store, 4, log)
 	go monitor.RunK8s(root, store, k8sObserver, log)
 	go gateway.RunRecovery(root, store, 2*time.Second)

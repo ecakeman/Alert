@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AlertFlow 端到端演练（BACKEND_AND_DRILL_REVIEW.md 场景 B）：
+# AlertFlow 本地端到端演练：
 # 真实 HTTP 目标连续失败 -> Go 监控判定 ABNORMAL -> Episode -> 诊断任务 ->
 # 产物可读 -> 恢复/归档。在 deploy 目录执行，可重复运行（每次创建唯一 service_key）。
 #
@@ -15,7 +15,6 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 RUN_ID="$(date +%s)-$$"
-API_URL="http://127.0.0.1:18080"
 
 fail() {
   echo "e2e 失败: $*" >&2
@@ -26,7 +25,7 @@ fail() {
 # 不 source .env（模板注释和带空格的值不适合 bash 解析）。
 env_value() {
   local key="$1" default="${2:-}" value=""
-  if [[ -n "${!key:-}" ]]; then
+  if [[ -v "$key" ]]; then
     value="${!key}"
   elif [[ -f .env ]]; then
     value="$(sed -n "s/^${key}=//p" .env | tail -n 1 | tr -d '\r')"
@@ -36,6 +35,8 @@ env_value() {
 
 FAULT_PORT="$(env_value FAULT_PORT 18081)"
 FAULT_URL="http://127.0.0.1:${FAULT_PORT}"
+API_URL="http://127.0.0.1:$(env_value API_PORT 18080)"
+FRONTEND_URL="http://127.0.0.1:$(env_value FRONTEND_PORT 13000)"
 
 # Knowledge/FD 校验仅在显式启用 Knowledge 时执行：
 # COMPOSE_PROFILES 含 knowledge，或 ALERTFLOW_KNOWLEDGE_ENABLED=true。
@@ -134,13 +135,7 @@ except Exception:
 done
 docker compose exec -T agent python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health/live", timeout=2).read(); urllib.request.urlopen("http://127.0.0.1:8000/health/ready", timeout=2).read()'
 
-for _ in $(seq 1 60); do
-  if docker compose exec -T integration bash -c 'echo >/dev/tcp/127.0.0.1/8081'; then
-    break
-  fi
-  sleep 2
-done
-docker compose exec -T integration bash -c 'echo >/dev/tcp/127.0.0.1/8081'
+curl --noproxy '*' -fsS --retry 10 --retry-connrefused "${FRONTEND_URL}/api/v1/dashboard/summary" >/dev/null
 
 if [[ "$KNOWLEDGE_ON" == "true" ]]; then
   for _ in $(seq 1 60); do
@@ -150,6 +145,9 @@ if [[ "$KNOWLEDGE_ON" == "true" ]]; then
     sleep 2
   done
   docker compose exec -T knowledge-agent python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2).read()'
+  # 先将样本文档放入本次隔离知识库，稍后从本次 Episode 报告验证其出处。
+  KNOWLEDGE_DOCUMENT="$(docker compose exec -T knowledge-agent python - < knowledge-drill.py)"
+  [[ -n "$KNOWLEDGE_DOCUMENT" ]] || fail "演练手册未返回文档 ID"
 fi
 
 # 故障辅助服务只绑定宿主机回环地址，确认端口可用（初始 /health 可能是 200 或 500）。
@@ -322,6 +320,18 @@ HEALTH_BODY="$(curl --noproxy '*' -s "${FAULT_URL}/health" || true)"
 [[ "$HEALTH_CODE" == "200" && "$HEALTH_BODY" == "ok" ]] \
   || fail "恢复后 /health 应为 200/ok，实际 HTTP ${HEALTH_CODE} body=${HEALTH_BODY}"
 
+for _ in $(seq 1 40); do
+  EPVIEW="$(api_get "/api/v1/episodes/${EP}")"
+  MON="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["monitor_status"])' <<<"$EPVIEW")"
+  [[ "$MON" == NORMAL ]] && break
+  sleep 1
+done
+python3 -c 'import json,sys
+e=json.load(sys.stdin)
+assert (e["status"],e["monitor_status"],e["app_status"]) == ("ACTIVE","NORMAL","UNKNOWN"), e
+' <<<"$EPVIEW" || fail "仅监控恢复时应继续等待应用明确恢复"
+echo "仅监控恢复：Episode 仍为 ACTIVE，等待应用上报"
+
 LATER="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NORMAL_EVENT_ID="health-normal-${RUN_ID}"
 NORMAL_BODY=$(cat <<JSON
@@ -349,9 +359,31 @@ if [[ "$STATUS" != "ARCHIVED" ]]; then
 fi
 echo "Episode 已归档: ${EP}"
 
-# ---------- 7. Knowledge / FD 校验（仅显式启用 Knowledge 时执行） ----------
-if [[ "$KNOWLEDGE_ON" == "true" ]]; then
-  docker compose exec -T agent python - <<PY
+# ---------- 7. 从前端代理读最终报告，从数据库和检索入口核对同一故障文档 ----------
+python3 -c 'import json,sys
+e=json.load(sys.stdin)
+assert e["app_status"] == e["monitor_status"] == "NORMAL"
+assert e["processed_input_version"] == e["final_input_version"] == e["input_version"] > 0
+' <<<"$EPVIEW" || fail "事件已归档，但双来源状态或最终输入版本不一致"
+curl --noproxy '*' -fsS "${FRONTEND_URL}/api/v1/episodes/${EP}/artifacts?type=DIAGNOSIS_REPORT" | \
+  python3 -c 'import json,sys
+d=json.load(sys.stdin)["content_json"]
+sources={s["id"]:s for s in d["evidence"]}
+assert any(s["kind"]=="timeline" for s in sources.values()), "没有现场记录"
+assert d["claims"] and all(c["rationale"] and c["evidence_ids"] and set(c["evidence_ids"]) <= sources.keys() for c in d["claims"]), "判断缺少出处"
+if sys.argv[1]:
+    documents={key for key,s in sources.items() if s["kind"]=="document" and s["document_id"]==sys.argv[1]
+               and s["document_version_id"] and s["chunk_id"] and "checkout timeouts and pool waiters" in s["excerpt"]}
+    assert documents and any(documents.intersection(c["evidence_ids"]) for c in d["claims"]), "未有判断引用本次上传的演练手册原文"
+    print("演练手册出处:", ", ".join(sorted(documents)))
+print("最终报告：%d 条判断，%d 项证据" % (len(d["claims"]), len(sources)))
+' "${KNOWLEDGE_DOCUMENT:-}"
+api_get "/api/v1/episodes/${EP}/artifacts?type=INVESTIGATION" | python3 -c 'import json, re, sys
+text = json.load(sys.stdin)["content_text"]
+first = re.search(r"^## 第 1 轮\n(.*?)(?=^#{1,2} |\Z)", text, re.M | re.S)
+assert first and "timeline:MONITOR_POINT/" in first[1] and re.search(r"\"status_code\"\s*:\s*500\b", first[1]), "首轮调查缺少触发故障的 HTTP 500 采样"
+' || fail "首轮调查未保留真实故障采样"
+docker compose exec -T agent python - <<PY
 import asyncio
 import os
 from alertflow_agent.fd import connect, search_faults
@@ -363,79 +395,15 @@ async def main():
     finally:
         await conn.close()
     assert hits, "fd was not retrieved"
-    matched = [hit for hit in hits if hit["service_id"] == "${SID}"]
-    assert matched, hits
-    print(matched[0]["fd_id"])
+    from alertflow_agent.fd import stable_fd_id
+    fd_id = stable_fd_id("${EP}")
+    assert any(hit["fd_id"] == fd_id and hit["service_id"] == "${SID}" for hit in hits), [h["fd_id"] for h in hits]
+    print("故障文档已可检索:", fd_id)
 
 asyncio.run(main())
 PY
-  RECEIPTS=$(docker compose exec -T postgres psql -U alertflow -d alertflow -tAc "SELECT count(*) FROM system.episode_fault_document_refs WHERE episode_id='${EP}'::uuid")
-  if [[ "${RECEIPTS}" -lt 1 ]]; then
-    echo "fault document receipt missing" >&2
-    exit 1
-  fi
-  INVOKED=$(docker compose exec -T postgres psql -U alertflow -d alertflow -tAc "SELECT count(*) FROM gateway.agent_invocations WHERE status='COMPLETED'")
-  if [[ "${INVOKED}" -lt 1 ]]; then
-    echo "knowledge invocation did not complete" >&2
-    docker compose exec -T postgres psql -U alertflow -d alertflow -c "SELECT status, error_code, left(safe_message,120) FROM gateway.agent_invocations" >&2 || true
-    exit 1
-  fi
-  docker compose exec -T -e KNOWLEDGE_A2A_TOKEN="${KNOWLEDGE_A2A_TOKEN}" knowledge-agent python - <<'PY'
-import json, os, time, urllib.request
-token = os.environ["KNOWLEDGE_A2A_TOKEN"]
-boundary = "----alertflow"
-payload = (
-    f"--{boundary}\r\n"
-    'Content-Disposition: form-data; name="file"; filename="sample.txt"\r\n'
-    "Content-Type: text/plain\r\n\r\n"
-    "AlertFlow knowledge sample: pool exhausted on orders database\r\n"
-    f"--{boundary}\r\n"
-    'Content-Disposition: form-data; name="title"\r\n\r\n'
-    "orders pool\r\n"
-    f"--{boundary}--\r\n"
-).encode()
-req = urllib.request.Request(
-    "http://127.0.0.1:8000/spaces/operations-manual/documents",
-    data=payload,
-    method="POST",
-    headers={"Authorization": f"Bearer {token}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
-)
-with urllib.request.urlopen(req, timeout=10) as resp:
-    created = json.load(resp)
-job_id = created["job_id"]
-status = ""
-for _ in range(20):
-    with urllib.request.urlopen(urllib.request.Request(
-        f"http://127.0.0.1:8000/jobs/{job_id}",
-        headers={"Authorization": f"Bearer {token}"},
-    ), timeout=5) as resp:
-        job = json.load(resp)
-    status = job["status"]
-    if status == "READY":
-        break
-    time.sleep(1)
-if status != "READY":
-    raise SystemExit(f"ingest status={status} error={job.get('last_error')}")
-message = {
-    "jsonrpc": "2.0",
-    "id": "sample",
-    "method": "message/send",
-    "params": {"message": {"parts": [{"data": {"query": "pool exhausted", "invocationId": "sample-ingest"}}]}},
-}
-req = urllib.request.Request(
-    "http://127.0.0.1:8000/",
-    data=json.dumps(message).encode(),
-    method="POST",
-    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req, timeout=30) as resp:
-    result = json.load(resp)
-text = json.dumps(result, ensure_ascii=False)
-if "pool exhausted" not in text:
-    raise SystemExit(text[:500])
-print("knowledge sample retrieved")
-PY
-fi
+RECEIPTS=$(docker compose exec -T postgres psql -U alertflow -d alertflow -tAc "SELECT count(*) FROM system.episode_fault_document_refs r JOIN cognitive.fault_documents f USING(episode_id,fd_id) WHERE r.episode_id='${EP}'::uuid AND f.index_status='READY'")
+[[ "$RECEIPTS" == "1" ]] || fail "未找到本次故障唯一的 READY 归档回执"
 
 # ---------- 8. 恢复演练前暂停的目标，并断言恢复成功 ----------
 restore_prior_targets

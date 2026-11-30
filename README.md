@@ -1,85 +1,64 @@
 # AlertFlow
 
-**面向服务故障的 AI 辅助诊断平台。**
+AlertFlow 把一次服务故障的报警、监控变化、调查记录和诊断报告放在同一个 **Episode** 里。打开控制台，可以看到故障何时发生、哪些信息支持当前判断、还有什么没有查清，以及服务是否已经恢复。
 
-AlertFlow 集成服务健康监控、应用事件接入、Agent 诊断和故障归档，提供统一的运维控制台。系统以一次故障（Episode）组织报警、采样、调查过程和诊断报告，帮助运维人员跟踪异常变化、查看诊断依据，并检索已有故障经验。
+## 在本地跑一次故障
 
-## 核心能力
+从仓库根目录执行下列命令。需要 Docker Engine、Docker Compose、Bash、curl 和 Python 3；默认不用配置模型密钥，也不用连接 Kubernetes。
 
-- **服务健康监控**：支持 HTTP、TCP 和 Kubernetes Deployment / StatefulSet；Kubernetes 采用固定周期批量轮询。
-- **故障过程跟踪**：关联应用报警、监控变化与恢复事件，在同一个 Episode 中维护时间轴和诊断进展。
-- **Agent 诊断**：结合故障上下文开展多轮调查，随新输入更新分析，保存调查记录和结构化报告。
-- **按需现场取证**：通过 MCP 查询工作负载、关联 Pod、事件及有限日志，为诊断补充 Kubernetes 现场信息。
-- **历史经验检索**：检索已归档故障；可选接入独立 Knowledge Agent，补充知识库证据。
-- **可视化工作台**：集中查看运行总览、服务与监控目标、故障详情、调查过程及诊断结论。
+```bash
+COMPOSE_PROJECT_NAME=alertflow-drill bash deploy/e2e.sh
+```
 
-应用报警或监控异常会触发故障处理。应用与监控均明确恢复、最终诊断完成后，系统再执行归档，保留本次调查与报告供后续查询。
+脚本会构建并启动服务，让一个真实 HTTP 健康检查返回 `500`，补充应用事件，再恢复服务并检查归档结果。运行结束会打印 Episode ID，并保留容器供查看。打开 [本地控制台](http://127.0.0.1:13000)，从「故障记录」进入这次演练。调查记录按轮次保存；在诊断报告中展开「查看判断依据」，可以找到引用的记录和原文。
+
+只启动空环境可执行 `docker compose -f deploy/docker-compose.yml up -d --build`。默认演练使用脚本模型整理证据。要接入实际模型或变更端口，参数见 [环境配置模板](deploy/.env.example)。控制台和 API 默认仅绑定宿主机回环地址。
+
+## 一次故障怎样流转
+
+1. **发现异常。** Go 分别记录应用上报和主动监控的状态。应用报警，或者任一必需目标连续失败达到阈值，都能开启诊断。同一服务已有活动故障时，新信息进入同一个 Episode。
+2. **持续调查。** Go 合并尚未处理的输入，向 Python 下发有明确版本范围的任务。Python 先读这一批的时间轴，再按需查现场、历史故障或运维手册。调查期间到达的新事件留给下一轮处理。
+3. **确认恢复并归档。** 应用须明确上报 `NORMAL`，监控侧也须确认恢复。只恢复一侧、另一侧仍是 `UNKNOWN` 时，故障继续保持活动。最后一批诊断完成后，Python 保存故障文档与检索索引；Go 收到归档回执才把状态改为 `ARCHIVED`。
+
+## 健康检测与现场取证
+
+| | 什么时候请求 | 读取什么 |
+|---|---|---|
+| HTTP / TCP 探测 | 在目标的采样间隔到期时 | 固定 worker 池探测已配置的地址，按连续失败和恢复次数确认状态 |
+| Kubernetes 健康检测 | 在工作负载的采样间隔到期时 | Go 的一个采集循环按类型和超时合并到期目标，向 APIServer 分页 `List` Deployment 或 StatefulSet；根据期望和可用或就绪副本判断健康 |
+| Kubernetes 诊断工具 | Agent 调查时按需调用 | Python 通过 MCP 让 Go 查询本次故障关联的工作负载、Pod、事件和有限日志，结果进入证据记录 |
+
+例：五个同类型、同超时的 Deployment 同时到期，会共用一次列表查询（结果过多时续页）。日常轮询不拉 Pod 日志。若列表只读到一半就失败，该服务这轮不更新健康状态。工作负载在 [YAML 示例](deploy/kubernetes-targets.example.yaml) 中配置；集群凭据只交给 Go。详见 [Kubernetes 采集与工具](docs/design/kubernetes-polling-and-tools.md)。
+
+## 组件分工
+
+```mermaid
+flowchart LR
+    App[应用上报] --> Go[Go 后端]
+    Web[Vue 控制台] --> Go
+    Go <-->|gRPC：任务、时间轴、产物、回执| Agent[Python Agent]
+    Go -->|健康轮询与现场读取| K8s[Kubernetes APIServer]
+    Agent -->|MCP：按需取证| Go
+    Agent -->|可选 A2A：检索运维手册| KB[Knowledge Agent]
+```
+
+Go 管理采样、故障状态和任务。任务与待发送通知一同写入 PostgreSQL，Go 消费 Kafka 通知后直接调用 Python。Python 管理诊断工作流、MCP 工具、A2A 和归档。报告将现场观察、假设和未知项分开；手册命中保留文档版本和原文片段，供读者回查。Redis 用于查询缓存。
 
 ## 界面预览
 
-| 运行总览 | 服务管理 |
+以下四幅图沿用此前演练的界面截图。
+
+| 运行总览 | 服务目录 |
 |---|---|
-| ![运行总览](docs/screenshots/01-dashboard.png) | ![服务管理](docs/screenshots/02-services.png) |
+| ![服务状态、监控趋势与最近故障](docs/screenshots/01-dashboard.png) | ![服务列表与状态](docs/screenshots/02-services.png) |
 
 | 故障详情 | 调查记录 |
 |---|---|
-| ![故障详情](docs/screenshots/07-episode-detail.png) | ![调查记录](docs/screenshots/08-episode-investigation.png) |
+| ![故障时间轴与诊断报告](docs/screenshots/07-episode-detail.png) | ![按轮次查看调查记录](docs/screenshots/08-episode-investigation.png) |
 
-截图来自本地 Compose 演练，展示服务管理和诊断产物。
+## 运行资料
 
-## 系统架构
-
-```mermaid
-flowchart TB
-    Sources[健康采样与应用事件] --> Go[Go · 监控、故障管理与任务调度]
-    Web[Vue 运维控制台] <--> Go
-    Go <-->|gRPC| Java[Java · 调用治理与协议网关]
-    Java <-->|gRPC| Agent[Python · 诊断与归档工作流]
-    Agent --> Artifacts[调查记录、诊断报告与历史故障索引]
-```
-
-Go 维护健康状态与故障生命周期，通过 PostgreSQL Outbox 和 Kafka 驱动任务调度；Java 桥接服务间调用并提供 MCP Gateway；Python 执行诊断、归档和历史故障检索。业务数据持久化到 PostgreSQL，Redis 用作查询缓存，LangGraph Checkpoint 用于工作流恢复。
-
-诊断取证沿 **Agent → Java MCP Gateway → Go Kubernetes 工具 → APIServer** 调用，集群身份由 Go 持有。Knowledge Agent 是可选独立服务，经 Java 的 A2A 链路接入。日常健康采集和诊断取证各自运行，取证结果不直接修改服务健康状态。
-
-## 快速开始
-
-本地启动需要 Docker Engine 和 Docker Compose。在仓库根目录复制环境配置：
-
-```bash
-cp deploy/.env.example deploy/.env
-```
-
-需要真实模型诊断时，先在 `deploy/.env` 填写 `ALERTFLOW_LLM_API_KEY`，并按模型服务设置 `ALERTFLOW_LLM_BASE_URL` 和 `ALERTFLOW_LLM_MODEL`。不填写密钥则使用 ScriptedModel，生成用于体验处理流程的脚本化结果。
-
-构建并启动：
-
-```bash
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
-```
-
-- 控制台：`http://127.0.0.1:13000`
-- API：`http://127.0.0.1:18080/api/v1`
-
-可通过下列脚本体验故障、诊断、恢复和归档。脚本需要 Bash、curl、Python 3，会写入测试数据并临时停用已有监控目标，应在独立演练环境运行；配置和检查步骤见[运行手册](docs/engineering/runtime-and-http.md)。
-
-```bash
-bash deploy/e2e.sh
-```
-
-## 部署与文档
-
-Kubernetes 清单部署 Go、Java、Python 和前端应用，使用外部已有基础设施。工作负载监控默认关闭，当前支持单 namespace 的 Deployment / StatefulSet。开启 MCP 取证还需配置 Go 与 Java 共享的独立 `ALERTFLOW_K8S_MCP_TOKEN`，并保持 Agent 与 Gateway 的鉴权配置一致。
-
-- [运行与故障演练](docs/engineering/runtime-and-http.md)：环境变量、接口和排障入口。
-- [Kubernetes 部署](deploy/k8s/README.md)：镜像、外部依赖、Secret、RBAC 和启用步骤。
-- [Kubernetes 采集与工具设计](docs/design/kubernetes-polling-and-tools.md)：批量轮询、MCP 工具契约和验证记录。
-- [集成侧设计](docs/design/integration-side.md)：Java 调用治理与协议接入。
-- [Knowledge Agent 集成](docs/design/knowledge-agent-integration.md)：可选知识库服务和 A2A 配置。
-- [业务建模基线](docs/design/v1.md)：故障、输入版本与任务模型的设计背景。
-
-## 当前范围
-
-- 按单副本部署，尚未提供高可用保证；Kubernetes 采集不覆盖多集群和 Node 健康监控。
-- 控制台尚无用户鉴权，服务间 gRPC 尚未启用 TLS，运行环境应位于可信网络。
-- 已有自动化回归与 Kubernetes 清单静态检查，真实集群运行验收尚未完成。
+- [运行手册与 HTTP 接口](docs/engineering/runtime-and-http.md)：本地配置、健康检查、应用事件和报告查询。
+- [Kubernetes 部署说明](deploy/k8s/README.md)：应用清单、目标文件、凭据与 RBAC。当前支持一个 namespace，使用周期性 List。
+- [接入运维知识库](docs/design/knowledge-agent-integration.md)：可选服务的启动与文档引用契约。
+- [本地验收记录](docs/evidence/local-drill.md)：本次运行使用的模型模式、故障记录与验证范围。

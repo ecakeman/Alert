@@ -11,6 +11,8 @@ MAX_RESULT_CHARS = 64 << 10
 MAX_TOOLS = 128
 MAX_TOOL_PAGES = 10
 SUPPORTED_PROTOCOLS = {"2025-11-25", "2025-06-18", "2025-03-26"}
+KUBERNETES_TOOLS = frozenset({"get_workloads", "list_pods", "get_events", "get_logs"})
+MCP_TOOL_NAMES = {f"kubernetes.{tool}": tool for tool in KUBERNETES_TOOLS}
 
 
 class McpError(RuntimeError):
@@ -37,7 +39,7 @@ def model_tool(tool: dict) -> dict:
 
 
 class McpClient:
-    """连接 Java MCP Gateway。目录为空时调用方仍可继续诊断。"""
+    """把 Go 的只读工具发布为 kubernetes.*，仅使用配置的上游地址和凭据。"""
 
     def __init__(self, endpoint: str, token: str, client: httpx.AsyncClient, *, timeout: float = MCP_TIMEOUT_SECONDS):
         self.endpoint = endpoint
@@ -50,6 +52,9 @@ class McpClient:
         self._initialized = False
 
     async def list_tools(self) -> list[dict]:
+        return [model_tool(tool) for tool in await self.catalog()]
+
+    async def catalog(self) -> list[dict]:
         try:
             async with asyncio.timeout(self.timeout):
                 await self._initialize()
@@ -66,14 +71,14 @@ class McpClient:
                         if not isinstance(item, dict):
                             raise McpError("MCP 工具目录包含无效条目")
                         name = item.get("name")
-                        if not isinstance(name, str) or "." not in name:
+                        if not isinstance(name, str) or name not in KUBERNETES_TOOLS:
                             continue
                         if not isinstance(item.get("inputSchema"), dict):
                             raise McpError("MCP 工具缺少参数 schema")
                         if name in names:
                             continue
                         names.add(name)
-                        tools.append(model_tool(item))
+                        tools.append({**item, "name": f"kubernetes.{name}"})
                         if len(tools) > MAX_TOOLS:
                             raise McpError("MCP 工具目录超过数量上限")
                     cursor = listed.get("nextCursor")
@@ -87,23 +92,29 @@ class McpClient:
             raise McpError("MCP 工具目录请求超时") from exc
 
     async def call_tool(self, name: str, arguments: dict) -> str:
+        result = await self.call_result(name, arguments)
+        content = result.get("content") or []
+        parts = [part["text"] for part in content
+                 if isinstance(part, dict) and isinstance(part.get("text"), str)]
+        if not parts and "structuredContent" in result:
+            parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
+        text = bounded_text("\n".join(parts))
+        if result.get("isError"):
+            raise McpError(text or "MCP 工具执行失败，未返回说明")
+        return text
+
+    async def call_result(self, name: str, arguments: dict) -> dict:
+        if not isinstance(name, str) or name not in MCP_TOOL_NAMES:
+            raise McpError("没有权限调用该工具")
         if not isinstance(arguments, dict):
             raise McpError("MCP 工具参数必须是对象")
         try:
             async with asyncio.timeout(self.timeout):
                 await self._initialize()
-                result = await self._rpc("tools/call", {"name": name, "arguments": arguments})
-                content = result.get("content") or []
-                if not isinstance(content, list):
+                result = await self._rpc("tools/call", {"name": MCP_TOOL_NAMES[name], "arguments": arguments})
+                if not isinstance(result.get("content"), list) or not isinstance(result.get("isError", False), bool):
                     raise McpError("MCP 工具结果格式无效")
-                parts = [part["text"] for part in content
-                         if isinstance(part, dict) and isinstance(part.get("text"), str)]
-                if not parts and "structuredContent" in result:
-                    parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
-                text = bounded_text("\n".join(parts))
-                if result.get("isError"):
-                    raise McpError(text or "MCP 工具执行失败，未返回说明")
-                return text
+                return result
         except TimeoutError as exc:
             raise McpError("MCP 工具请求超时") from exc
 
@@ -141,8 +152,8 @@ class McpClient:
         try:
             async with self._slots:
                 async with self.client.stream("POST", self.endpoint, headers={
-                    "Authorization": f"Bearer {self.token}", "Accept": "application/json",
-                }, json=body, timeout=self.timeout) as response:
+                    "Authorization": f"Bearer {self.token}", "Accept": "application/json, text/event-stream",
+                }, json=body, timeout=self.timeout, follow_redirects=False) as response:
                     if not 200 <= response.status_code < 300:
                         raise McpError(f"MCP HTTP 请求失败（{response.status_code}）")
                     data = bytearray()

@@ -115,6 +115,7 @@ type Target struct {
 type KubernetesTargetConfig struct {
 	ResourceKind string `json:"resource_kind"`
 	ResourceName string `json:"resource_name"`
+	Namespace    string `json:"namespace,omitempty"`
 }
 
 // ParseKubernetesTargetConfig 解析并校验 KUBERNETES 目标配置。
@@ -134,6 +135,9 @@ func ParseKubernetesTargetConfig(raw json.RawMessage) (KubernetesTargetConfig, e
 	}
 	if problems := validation.IsDNS1123Subdomain(cfg.ResourceName); len(problems) > 0 {
 		return cfg, errCode("VALIDATION", "config.resource_name is not a valid Kubernetes resource name", 400)
+	}
+	if cfg.Namespace != "" && len(validation.IsDNS1123Label(cfg.Namespace)) != 0 {
+		return cfg, errCode("VALIDATION", "config.namespace is not a valid Kubernetes namespace", 400)
 	}
 	return cfg, nil
 }
@@ -163,20 +167,8 @@ func (s *Store) CreateService(ctx context.Context, in CreateServiceInput) (Servi
 	id := uuid.New()
 	now := s.now()
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO system.services
-			(service_id, service_key, name, description, enabled, monitor_aggregation_mode, authority_producer_id, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,TRUE,'ANY_REQUIRED',$5,$6,$6)`,
-			id, in.ServiceKey, in.Name, in.Description, in.AuthorityProducerID, now)
-		if err != nil {
+		if err := insertService(ctx, tx, id, in, now); err != nil {
 			return err
-		}
-		for _, src := range []string{SourceMonitor, SourceApp} {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO system.service_source_states (service_id, source, status, updated_at)
-				VALUES ($1,$2,'UNKNOWN',$3)`, id, src, now); err != nil {
-				return err
-			}
 		}
 		for _, t := range in.Targets {
 			if _, err := insertTarget(ctx, tx, id, t, now); err != nil {
@@ -189,6 +181,21 @@ func (s *Store) CreateService(ctx context.Context, in CreateServiceInput) (Servi
 		return ServiceView{}, err
 	}
 	return s.GetService(ctx, id)
+}
+
+func insertService(ctx context.Context, tx *sql.Tx, id uuid.UUID, in CreateServiceInput, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO system.services
+		(service_id, service_key, name, description, enabled, monitor_aggregation_mode, authority_producer_id, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,TRUE,'ANY_REQUIRED',$5,$6,$6)`,
+		id, in.ServiceKey, in.Name, in.Description, in.AuthorityProducerID, now)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO system.service_source_states (service_id, source, status, updated_at)
+		VALUES ($1,'MONITOR','UNKNOWN',$2), ($1,'APP','UNKNOWN',$2)`, id, now)
+	return err
 }
 
 // normalizeTarget 校验目标定义，并为 KUBERNETES 类型补齐默认值。

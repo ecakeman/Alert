@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 
@@ -25,5 +25,9 @@ def create_app(runtime) -> FastAPI:
         if not ok:
             return JSONResponse({"status": "not_ready", "reason": reason}, status_code=503)
         return {"status": "ready"}
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        return await runtime.mcp_gateway.handle(request)
 
     return app

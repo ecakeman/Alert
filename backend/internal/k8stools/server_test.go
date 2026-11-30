@@ -124,6 +124,15 @@ func TestProviderAuthenticationAndCatalog(t *testing.T) {
 	}
 }
 
+func TestMismatchedTargetNamespaceDoesNotReadCluster(t *testing.T) {
+	f := newFixture()
+	f.scope.targets[0].Config.Namespace = "other"
+	result, failed := callTool(t, f.server, "get_workloads", nil)
+	if !failed || result["error_code"] != "NAMESPACE_MISMATCH" || len(f.client.Actions()) != 0 {
+		t.Fatalf("out-of-scope namespace: result=%+v, actions=%v", result, f.client.Actions())
+	}
+}
+
 func TestWorkloadEvidenceUsesTrustedTargetsAndOmitsEnvironment(t *testing.T) {
 	f := newFixture()
 	result, bad := callTool(t, f.server, "get_workloads", nil)
