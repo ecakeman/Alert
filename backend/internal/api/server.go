@@ -22,10 +22,11 @@ type ArtifactSource interface {
 
 // Server 是管理与应用上报的 HTTP 入口。
 type Server struct {
-	Store     *system.Store
-	Artifacts ArtifactSource
-	Cache     cache.Aside
-	Log       *slog.Logger
+	Store           *system.Store
+	Artifacts       ArtifactSource
+	KubernetesTools http.Handler
+	Cache           cache.Aside
+	Log             *slog.Logger
 }
 
 func (s *Server) Handler() http.Handler {
@@ -39,6 +40,9 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(c.Writer, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	engine.GET("/readyz", s.readyz)
+	if s.KubernetesTools != nil {
+		engine.POST("/internal/mcp/kubernetes", gin.WrapH(s.KubernetesTools))
+	}
 	engine.GET("/api/v1/dashboard/summary", s.dashboard)
 	engine.GET("/api/v1/services", s.listServices)
 	engine.POST("/api/v1/services", s.createService)

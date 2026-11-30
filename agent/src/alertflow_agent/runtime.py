@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import copy
 import logging
 import os
 import signal
@@ -17,7 +18,7 @@ from alertflow_agent.fd import connect, fault_content_hash, save_fault_document,
 from alertflow_agent.gen.alertflow.agent.v1 import agent_pb2, agent_pb2_grpc
 from alertflow_agent.http_app import create_app
 from alertflow_agent.invocation import AgentInvocationClient
-from alertflow_agent.mcp_client import McpClient
+from alertflow_agent.mcp_client import McpClient, bounded_text
 from alertflow_agent.receipts import accept_task, advisory_lock, advisory_unlock, mark_finished, mark_running, unfinished
 from alertflow_agent.workflow import ArchiveModel, model_from_env, run_archive, run_diagnosis
 
@@ -42,6 +43,15 @@ def _int_env(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+async def _mcp_catalog(client) -> tuple[list[dict], str]:
+    if client is None:
+        return [], ""
+    try:
+        return await client.list_tools(), ""
+    except Exception as exc:
+        return [], bounded_text(f"MCP 工具目录不可用：{exc}；本轮继续使用其他诊断材料", 2000)
+
+
 class SystemClient:
     def __init__(self, stub, db):
         self.stub = stub
@@ -56,10 +66,30 @@ class SystemClient:
         return await self.invocation.invoke(state)
 
     async def call_mcp(self, state, action):
-        if self.mcp is None:
-            raise RuntimeError("mcp gateway is not configured")
-        text = await self.mcp.call_tool(action.get("name") or "", {"episode_id": state.get("episode_id")})
-        return {"name": action.get("name"), "text": text}
+        name = action.get("name")
+        try:
+            if self.mcp is None:
+                raise ValueError("MCP Gateway 未配置")
+            if not isinstance(name, str) or not any(
+                    isinstance(tool, dict) and tool.get("name") == name for tool in state.get("mcp_tools") or []):
+                raise ValueError("只能调用本轮工具目录中的工具")
+            arguments = action.get("arguments", {})
+            if not isinstance(arguments, dict):
+                raise ValueError("工具 arguments 必须是对象")
+            arguments = copy.deepcopy(arguments)
+            if name.startswith("kubernetes."):
+                arguments["_context"] = {
+                    "task_id": state["task_id"], "episode_id": state["episode_id"],
+                    "execution_generation": int(state["execution_generation"]),
+                    "input_version": int(state["input_version_to"]),
+                }
+            else:
+                # 保留原 provider 的 episode_id 参数，同时允许按 schema 传其他参数。
+                arguments["episode_id"] = state["episode_id"]
+            text = await self.mcp.call_tool(name, arguments)
+            return {"name": name, "text": bounded_text(text), "error": False}
+        except Exception as exc:
+            return {"name": name, "text": bounded_text(f"MCP 取证失败：{exc}", 4000), "error": True}
 
     async def get_input(self, task: dict):
         return await self.stub.GetEpisodeInput(agent_pb2.GetEpisodeInputRequest(
@@ -304,7 +334,7 @@ class AgentRuntime:
                 task["service_id"] = snap.service_id
                 task["episode_started_at"] = snap.episode_started_at.ToDatetime(timezone.utc).isoformat()
                 task["knowledge_enabled"] = self.knowledge_enabled
-                task["mcp_tools"] = await self.mcp_client.list_tools() if self.mcp_client is not None else []
+                task["mcp_tools"], task["mcp_error"] = await _mcp_catalog(self.mcp_client)
                 await run_diagnosis(self.model, client, task, self.checkpointer)
                 await client.complete(task, "SUCCEEDED", processed=int(task.get("input_version_to") or 0))
             await mark_finished(conn, task["task_id"], "COMPLETED", {"outcome": "SUCCEEDED"}, "CONFIRMED")

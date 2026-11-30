@@ -16,7 +16,7 @@ PostgreSQL、Kafka、Redis、Nacos 使用**外部已有环境**，本目录不�
 | 文件 | 内容 |
 |---|---|
 | `00-namespace.yaml` | `Namespace alertflow` + 专用 ServiceAccount `alertflow-go` |
-| `10-rbac.yaml` | `Role alertflow-k8s-reader` + `RoleBinding`（仅 apps/deployments、statefulsets 的 get） |
+| `10-rbac.yaml` | namespace 内只读 Role / RoleBinding：工作负载、ReplicaSet、Pod、Events、Pod 日志；无 watch 或写权限 |
 | `20-configmap.yaml` | 三个服务的非敏感配置：`alertflow-go-config`、`alertflow-integration-config`、`alertflow-agent-config` |
 | `30-services.yaml` | 四个 ClusterIP Service：`alertflow`、`integration`、`agent`、`frontend` |
 | `40-deployments.yaml` | 四个 Deployment：单副本、`strategy: Recreate`、探针、资源限制 |
@@ -174,7 +174,7 @@ kubectl -n alertflow port-forward svc/frontend 13000:80
 
 默认关闭（`ALERTFLOW_K8S_ENABLED: "false"`）。RBAC 已为 Go 的 ServiceAccount `alertflow-go` 配置好：
 
-- `Role alertflow-k8s-reader`：`apps` 组的 `deployments`、`statefulsets`，仅 `get`；
+- `Role alertflow-k8s-reader`：`apps` 组的 `deployments`、`statefulsets`、`replicasets` 和 core 的 `pods` 允许 `get/list`；`events` 允许 `list`；`pods/log` 允许 `get`；
 - `RoleBinding alertflow-go-k8s-reader`：绑定到 `alertflow` namespace 下的 `alertflow-go`；
 - 没有 `ClusterRole` / `ClusterRoleBinding`。
 
@@ -195,14 +195,24 @@ kubectl -n alertflow rollout restart deploy/alertflow
 
 **namespace 限制**：本期为单 namespace 授权。若要监控 `alertflow` 以外的 namespace（例如 `default`），需要把 `10-rbac.yaml` 的 Role / RoleBinding 复制到目标 namespace（改 `metadata.namespace`，RoleBinding 的 subject 仍指向 `alertflow` namespace 的 `alertflow-go`），并把 `ALERTFLOW_K8S_NAMESPACE` 改为目标 namespace。
 
-观察器只做单次 `Get`，不使用 Informer / Watch；RBAC 拒绝、网络错误、超时等属于观察器自身错误，不会被记成工作负载故障。
+观察器按到期目标分组 `List`，完整读取分页；不使用 Informer / Watch。同一服务的本轮结果一起写入并聚合，任一到期目标采集失败时暂停该服务本轮更新。RBAC 拒绝、网络错误、超时等不会被记成工作负载故障，也不会用不完整结果确认恢复。
+
+启用 Agent 按需取证还需要：
+
+1. 在 `alertflow-secrets` 中配置独立的随机 `ALERTFLOW_K8S_MCP_TOKEN`，由 Go / Java 使用同一个值；不要使用 Agent → Java 的 token。
+2. 确认 Java 的 `INTEGRATION_MCP_UPSTREAMS` 包含 `kubernetes=http://alertflow:8080/internal/mcp/kubernetes`（清单已配置）。
+3. 保持 Python 的 `ALERTFLOW_MCP_TOKEN` 与 Java 的 `ALERTFLOW_MAIN_MCP_TOKEN` 一致，重启 Go / Java / Agent 使配置生效。
+
+Agent 将通过 Java 调用 `kubernetes.get_workloads`、`list_pods`、`get_events`、`get_logs`。这些工具只允许查询当前有效诊断任务所属服务配置的工作负载及关联 Pod，不需要给 Java / Python 挂载集群 token。未配置 K8s 取证 token 时，Go 不注册 provider 路由；关闭 K8s 时工具目录为空。网关首次查询失败或目录为空会有界重试，不要求按特定启动顺序才能发现工具。
+
+采集和取证的完整规则及验收入口见 [设计说明](../../docs/design/kubernetes-polling-and-tools.md)。APP 仍需明确上报 NORMAL；双来源恢复、最终诊断完成后才能进入归档。
 
 ## 8. 配置与资源说明
 
 - ConfigMap 键名就是环境变量名，可直接按需增删；修改后 `kubectl -n alertflow rollout restart deploy/<name>` 生效。
 - `JAVA_TOOL_OPTIONS` 默认 `-Xms128m -Xmx512m`，与 Java 容器 `768Mi` 内存上限匹配；如需调整堆，同时调整 `resources.limits.memory`。
 - `AGENT_MAX_CONCURRENT_TASKS` / `AGENT_TASK_QUEUE_CAPACITY` 默认 4 / 128，与 Compose 基线一致。
-- MCP：`alertflow-agent-config` 的 `ALERTFLOW_MCP_ENDPOINT` 指向 `http://integration:8081/mcp`；token 两端分别是 Java 的 `ALERTFLOW_MAIN_MCP_TOKEN` 与 Python 的 `ALERTFLOW_MCP_TOKEN`，均从 Secret 注入且带 `optional: true`，两者必须一致。`INTEGRATION_MCP_UPSTREAMS` 预留给 Java 的静态 MCP upstream（`provider=endpoint`），本期留空。
+- MCP：Agent → Java 的 `ALERTFLOW_MAIN_MCP_TOKEN` / `ALERTFLOW_MCP_TOKEN` 必须一致；Java → Go 的独立 `ALERTFLOW_K8S_MCP_TOKEN` 也必须两端一致。`INTEGRATION_MCP_UPSTREAMS` 已接入 Go Kubernetes provider；其他静态 upstream 可按 `provider=endpoint` 逗号分隔追加。
 - 模型：`ALERTFLOW_LLM_BASE_URL` / `ALERTFLOW_LLM_MODEL` 默认 `https://api.openai.com/v1` / `gpt-4o-mini`；Key 在 Secret 的 `ALERTFLOW_LLM_API_KEY`（可选，留空时 Agent 使用 ScriptedModel）。
 - 资源 requests/limits 是按小规模演示环境（约 6G 内存）给出的保守值，未做真实压测；上线前按集群监控数据调整。总量参考：Go 256Mi、Java 768Mi、Agent 768Mi、Frontend 128Mi（均指 limits）。
 - `terminationGracePeriodSeconds`：Go / Java / Python 为 45 秒（与后端有 deadline 的优雅退出一致），Frontend 为 15 秒。没有配置 `preStop sleep`。

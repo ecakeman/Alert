@@ -8,7 +8,7 @@ AlertFlow 将 HTTP / TCP 探测、Kubernetes 工作负载观察、应用侧事�
 
 ```mermaid
 flowchart LR
-    A[HTTP / TCP / K8s 观测] --> B[Go 状态聚合]
+    A[HTTP / TCP 探测与 K8s 批量轮询] --> B[Go 状态聚合]
     C[应用事件] --> B
     B --> D[Episode 与输入版本]
     D --> E[PostgreSQL Outbox / Kafka]
@@ -18,13 +18,16 @@ flowchart LR
     G --> I[诊断报告]
     H --> J[Episode 归档与历史检索]
     I --> J
+    G -->|按需取证| K[Java MCP Gateway]
+    K --> L[Go Kubernetes 只读工具]
+    L --> M[Kubernetes APIServer]
 ```
 
 ## 架构边界
 
 | 部分 | 职责 |
 |---|---|
-| **Go 系统侧** | 服务与监控目标、采样、状态聚合、Episode 生命周期、输入版本、任务编排 |
+| **Go 系统侧** | 服务与监控目标、健康采样、Kubernetes 只读取证工具、状态聚合、Episode 生命周期、输入版本、任务编排 |
 | **Java 集成侧** | Go / Python gRPC 桥接、远端调用治理、A2A 调用、MCP Gateway |
 | **Python 认知侧** | 基于故障时间轴和历史经验执行调查，生成并归档双诊断产物 |
 | **Web 控制台** | 服务运行状态、监控源管理、故障过程与诊断结果展示 |
@@ -33,12 +36,16 @@ PostgreSQL 保存业务事实；Redis 仅用于查询缓存；Kafka 传递任务
 
 ## 核心能力
 
-- **多源观测**：HTTP、TCP，以及单 namespace 下的 Kubernetes Deployment / StatefulSet。
+- **多源观测**：HTTP / TCP 探测，以及单 namespace 下 Kubernetes Deployment / StatefulSet 的固定周期批量轮询。
 - **故障建模**：失败与恢复阈值、监控与应用双来源状态、Episode 和输入版本。
 - **可靠任务交付**：PostgreSQL Outbox、Kafka 与 Agent 侧幂等 receipt。
-- **Agent 调查**：查询故障时间轴、历史故障与可选知识库证据。
+- **Agent 调查**：查询故障时间轴、历史故障、可选知识库，并通过 MCP 按需获取 Kubernetes 状态、关联 Pod、事件和有限日志。
 - **双产物留存**：调查记录与诊断报告按 Episode 保存，并形成历史故障索引。
 - **运维控制台**：总览、服务与监控目标管理、故障列表、时间轴、诊断结果。
+
+日常健康采集与 Agent 调查分开运行：HTTP / TCP 保留 worker 池；Kubernetes 由独立单协程将到期目标按资源类型和超时合并，向 APIServer 发起 `List` 请求并完整处理分页。Agent 需要更多现场信息时，再通过 MCP 获取当前工作负载、关联 Pod、事件和有限日志；这些取证请求不会改变健康判定或恢复计数。
+
+应用报警或监控异常（`APP == ABNORMAL || MONITOR == ABNORMAL`）会创建或继续故障，并按输入变化调度诊断。只有应用和监控都明确恢复（`APP == NORMAL && MONITOR == NORMAL`），最终诊断输入已处理且没有活动诊断任务，才进入归档流程；归档成功后 Episode 才变为 `ARCHIVED`。应用不再报警不等于已恢复，需要显式上报 `NORMAL`。
 
 ## 界面预览
 
@@ -50,7 +57,7 @@ PostgreSQL 保存业务事实；Redis 仅用于查询缓存；Kafka 传递任务
 |---|---|
 | ![故障详情](docs/screenshots/07-episode-detail.png) | ![调查记录](docs/screenshots/08-episode-investigation.png) |
 
-截图来自本地 Compose 演练：3 个演示服务、1 个进行中的故障 Episode，诊断由真实模型生成中文报告。
+沿用上一版 README 的本地 Compose 演练截图：3 个演示服务、1 个进行中的故障 Episode，诊断由真实模型生成中文报告。截图展示控制台与既有诊断产物，不作为本次 Kubernetes 取证能力的实集群验证。
 
 ## 本地启动
 
@@ -101,7 +108,18 @@ curl -s -X POST http://127.0.0.1:18081/recover                          # 恢复
 
 ## Kubernetes 部署
 
-Kubernetes 仅部署 Go、Java、Python 与前端应用。PostgreSQL、Kafka、Redis、Nacos 使用集群外部已有服务。应用为单副本；K8s 观察默认关闭，启用后 Go 使用 client-go 只读 Get Deployment / StatefulSet。
+Kubernetes 仅部署 Go、Java、Python 与前端应用。PostgreSQL、Kafka、Redis、Nacos 使用集群外部已有服务。应用为单副本；K8s 观察默认关闭，启用后 Go 使用 client-go 按固定周期批量 `List` Deployment / StatefulSet，不使用 Watch / Informer。
+
+诊断时，Agent 经 Java MCP Gateway 调用 Go 提供的四个只读工具：
+
+| 工具 | 用途 |
+|---|---|
+| `kubernetes.get_workloads` | 获取当前故障所属服务配置的工作负载及精简状态 |
+| `kubernetes.list_pods` | 查询通过 owner UID 确认关联的 Pod 与容器状态 |
+| `kubernetes.get_events` | 查询工作负载或关联 Pod 的有限事件 |
+| `kubernetes.get_logs` | 查询指定关联 Pod、容器的有限近期日志 |
+
+启用取证需配置独立的 `ALERTFLOW_K8S_MCP_TOKEN`，由 Go 与 Java 共享；Agent → Java 继续使用现有 MCP Token。集群凭据只由 Go 持有，工具作用域绑定当前有效诊断任务及其服务。网络错误、权限不足或不完整采集不会被当成工作负载故障，也不会用来确认恢复。
 
 完整镜像构建、Secret、RBAC、配置和部署命令见 [`deploy/k8s/README.md`](deploy/k8s/README.md)。Kubernetes 清单尚未在真实集群完成运行验证。
 
@@ -119,7 +137,7 @@ docs/          架构与工程说明
 
 ## 当前范围与限制
 
-- Kubernetes 仅支持单 namespace 的 Deployment / StatefulSet 只读观察；不包含 Pod / Node 监控、Informer / Watch、多集群或集群级权限。
+- Kubernetes 健康轮询仅支持单 namespace 的 Deployment / StatefulSet；关联 Pod、事件和日志仅用于 MCP 按需诊断，不提供 Pod / Node 健康监控、Informer / Watch、多集群或集群级权限。
 - Go、Java、Python 均按单副本部署；不包含 HPA 或高可用保证。
 - 控制台目前没有登录与权限系统，只适合本地或可信内网；不要直接暴露到公网。
 - 集群内 gRPC 当前未启用 TLS，应限制在可信网络边界内。
@@ -128,5 +146,6 @@ docs/          架构与工程说明
 
 - [Kubernetes 应用部署](deploy/k8s/README.md)
 - [运行时、HTTP 与 gRPC 边界](docs/engineering/runtime-and-http.md)
+- [Kubernetes 批量轮询与诊断工具](docs/design/kubernetes-polling-and-tools.md)
 - [集成侧设计](docs/design/integration-side.md)
 - [Knowledge Agent 集成](docs/design/knowledge-agent-integration.md)

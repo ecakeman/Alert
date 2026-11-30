@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -16,14 +17,28 @@ public class McpPolicy {
     private final Set<String> grants = ConcurrentHashMap.newKeySet();
     private final JdbcTemplate jdbc;
 
+    @Autowired
     public McpPolicy(JdbcTemplate jdbc) {
+        this(jdbc, System.getenv("ALERTFLOW_K8S_MCP_TOKEN"));
+    }
+
+    private McpPolicy(JdbcTemplate jdbc, String kubernetesToken) {
         this.jdbc = jdbc;
         remember(System.getenv("ALERTFLOW_MAIN_MCP_TOKEN"), "alertflow-main-agent");
         remember(System.getenv("KNOWLEDGE_AGENT_MCP_TOKEN"), "knowledge-agent");
+        if (kubernetesToken != null && !kubernetesToken.isBlank()) {
+            for (String tool : Set.of("get_workloads", "list_pods", "get_events", "get_logs")) {
+                grant("alertflow-main-agent", "kubernetes", tool);
+            }
+        }
     }
 
     public static McpPolicy memory() {
-        return new McpPolicy(null);
+        return memory(null);
+    }
+
+    public static McpPolicy memory(String kubernetesToken) {
+        return new McpPolicy(null, kubernetesToken);
     }
 
     public void remember(String token, String agent) {

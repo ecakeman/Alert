@@ -17,6 +17,7 @@ import (
 	"github.com/ecakeman/alertflow/backend/internal/cache"
 	"github.com/ecakeman/alertflow/backend/internal/db"
 	"github.com/ecakeman/alertflow/backend/internal/gateway"
+	"github.com/ecakeman/alertflow/backend/internal/k8stools"
 	"github.com/ecakeman/alertflow/backend/internal/monitor"
 	"github.com/ecakeman/alertflow/backend/internal/system"
 	agentv1 "github.com/ecakeman/alertflow/gen/agent/v1"
@@ -53,7 +54,8 @@ func main() {
 		k8sEnabled = false
 	}
 	k8sObserver := monitor.NewK8sObserver(k8sEnabled, env("ALERTFLOW_K8S_NAMESPACE", "default"), log)
-	go monitor.Run(root, store, 4, k8sObserver, log)
+	go monitor.Run(root, store, 4, log)
+	go monitor.RunK8s(root, store, k8sObserver, log)
 	go gateway.RunRecovery(root, store, 2*time.Second)
 	if brokers := split(os.Getenv("ALERTFLOW_KAFKA_BROKERS")); len(brokers) > 0 && brokers[0] != "" {
 		topic := env("ALERTFLOW_KAFKA_TOPIC", "alertflow.agent-task-ready.v1")
@@ -92,9 +94,17 @@ func main() {
 			grpcServer.Stop()
 		}
 	}()
+	var kubernetesTools http.Handler
+	if token := os.Getenv("ALERTFLOW_K8S_MCP_TOKEN"); token != "" {
+		client, namespace, clientErr := k8sObserver.KubernetesClient()
+		if clientErr != nil {
+			log.Warn("Kubernetes diagnostic tools unavailable", "err", clientErr)
+		}
+		kubernetesTools = k8stools.New(store, client, namespace, token)
+	}
 	httpServer := &http.Server{
 		Addr:    env("ALERTFLOW_HTTP_ADDR", ":8080"),
-		Handler: (&api.Server{Store: store, Cache: aside, Log: log, Artifacts: agentArtifacts(os.Getenv("ALERTFLOW_AGENT_GRPC_TARGET"))}).Handler(),
+		Handler: (&api.Server{Store: store, Cache: aside, Log: log, KubernetesTools: kubernetesTools, Artifacts: agentArtifacts(os.Getenv("ALERTFLOW_AGENT_GRPC_TARGET"))}).Handler(),
 	}
 	go func() {
 		defer shutdownWG.Done()

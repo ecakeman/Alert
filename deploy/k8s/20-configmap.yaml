@@ -26,9 +26,9 @@ data:
   # Kubernetes 工作负载监控默认关闭。启用方法见 README.md。
   ALERTFLOW_K8S_ENABLED: "false"
   # 被观察工作负载所在 namespace。必须与 10-rbac.yaml 授权的 namespace 一致，
-  # 否则 Get 会返回 403，属于观察器错误，而不是工作负载故障。
+  # 否则 Get/List 会返回 403，属于采集错误，而不是工作负载故障。
   # 改成目标 namespace 时，需要在那个 namespace 里另建同样的 Role/RoleBinding。
-  ALERTFLOW_K8S_NAMESPACE: "default"
+  ALERTFLOW_K8S_NAMESPACE: "alertflow"
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -51,8 +51,8 @@ data:
   # Knowledge Agent 本期不部署；仅当另外部署并启用知识检索时，此卡片地址才有意义。
   INTEGRATION_AGENT_CARDS: "knowledge-agent=http://knowledge-agent:8000"
   # 静态 MCP upstream 列表，格式 provider=endpoint，多个用逗号分隔。
-  # 本期没有外部 MCP upstream，留空即可；运行时仍可通过 MCP API 动态注册。
-  INTEGRATION_MCP_UPSTREAMS: ""
+  # Go provider 仅在配置 ALERTFLOW_K8S_MCP_TOKEN 时启用；K8s 开关关闭时目录为空。
+  INTEGRATION_MCP_UPSTREAMS: "kubernetes=http://alertflow:8080/internal/mcp/kubernetes"
   # Java 侧到 Go / Python 的 gRPC 目标（容器内默认值指向 127.0.0.1，必须显式覆盖）。
   INTEGRATION_GO_GRPC_TARGET: "alertflow:9090"
   INTEGRATION_PYTHON_GRPC_TARGET: "agent:9000"

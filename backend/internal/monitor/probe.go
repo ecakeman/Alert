@@ -99,8 +99,8 @@ func rawErr(err error) []byte {
 	return raw
 }
 
-// Run 用固定大小的 worker 池按间隔探测。取消 ctx 后退出。
-func Run(ctx context.Context, store *system.Store, workers int, k8s *K8sObserver, log *slog.Logger) {
+// Run 用固定大小的 worker 池执行 HTTP/TCP 探测；K8s 使用独立的批量轮询。
+func Run(ctx context.Context, store *system.Store, workers int, log *slog.Logger) {
 	if workers <= 0 {
 		workers = 4
 	}
@@ -115,7 +115,7 @@ func Run(ctx context.Context, store *system.Store, workers int, k8s *K8sObserver
 					if !ok {
 						return
 					}
-					sample, err := Probe(ctx, target, k8s)
+					sample, err := Probe(ctx, target, nil)
 					if err != nil {
 						if log != nil {
 							log.Error("monitor probe failed",
@@ -149,6 +149,9 @@ func Run(ctx context.Context, store *system.Store, workers int, k8s *K8sObserver
 			}
 			now := time.Now()
 			for _, target := range targets {
+				if target.TargetType == "KUBERNETES" {
+					continue
+				}
 				due := next[target.TargetID]
 				if now.Before(due) {
 					continue

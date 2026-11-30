@@ -48,123 +48,83 @@ type episodeRow struct {
 	FinalInputVersion     sql.NullInt64
 }
 
-// ApplyMonitorSample 写入 Service Timeline，更新目标与 MONITOR 来源，并在需要时维护 Episode。
+// ApplyMonitorSample 保留单目标采样入口，与批量采样使用同一事务规则。
 func (s *Store) ApplyMonitorSample(ctx context.Context, sample MonitorSample) (ApplyResult, error) {
+	return s.ApplyMonitorSamples(ctx, []MonitorSample{sample})
+}
+
+// ApplyMonitorSamples 原子应用同一服务的一轮采样，再聚合一次 MONITOR 与 Episode。
+// 每个目标在一批中只能出现一次，避免同一观察推进多次阈值。
+// PointID 只在单元素批次中返回；批量采样的全部点仍写入时间轴和 changed_refs。
+func (s *Store) ApplyMonitorSamples(ctx context.Context, samples []MonitorSample) (ApplyResult, error) {
+	if len(samples) == 0 {
+		return ApplyResult{}, errCode("VALIDATION", "monitor sample batch must not be empty", 400)
+	}
+	serviceID := samples[0].ServiceID
+	seen := make(map[uuid.UUID]bool, len(samples))
+	for _, sample := range samples {
+		if sample.ServiceID != serviceID {
+			return ApplyResult{}, errCode("VALIDATION", "monitor sample batch must belong to one service", 400)
+		}
+		if seen[sample.TargetID] {
+			return ApplyResult{}, errCode("VALIDATION", "monitor sample batch contains a duplicate target", 400)
+		}
+		seen[sample.TargetID] = true
+	}
+
 	var out ApplyResult
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if err := lockService(ctx, tx, sample.ServiceID); err != nil {
+		if err := lockService(ctx, tx, serviceID); err != nil {
 			return err
 		}
-		var targetType, targetKey string
-		var failTh, recTh int
-		var required, enabled bool
-		err := tx.QueryRowContext(ctx, `
-			SELECT target_type, target_key, failure_threshold, recovery_threshold, is_required, enabled
-			FROM system.service_monitor_targets
-			WHERE target_id=$1 AND service_id=$2 AND deleted_at IS NULL`, sample.TargetID, sample.ServiceID).
-			Scan(&targetType, &targetKey, &failTh, &recTh, &required, &enabled)
-		if err == sql.ErrNoRows {
-			return errCode("TARGET_NOT_FOUND", "monitor target not found", 404)
-		}
-		if err != nil {
-			return err
-		}
-		if !enabled {
-			return errCode("TARGET_DISABLED", "monitor target is disabled", 409)
-		}
-		prevMonitor, err := sourceStatus(ctx, tx, sample.ServiceID, SourceMonitor)
-		if err != nil {
-			return err
-		}
-		var status string
-		var fails, oks int
-		err = tx.QueryRowContext(ctx, `
-			SELECT status, consecutive_failures, consecutive_successes
-			FROM system.service_monitor_target_states WHERE target_id=$1 FOR UPDATE`, sample.TargetID).
-			Scan(&status, &fails, &oks)
+		prevMonitor, err := sourceStatus(ctx, tx, serviceID, SourceMonitor)
 		if err != nil {
 			return err
 		}
 		now := s.now()
-		if sample.ObservedAt.IsZero() {
-			sample.ObservedAt = now
-		}
-		if sample.Success {
-			oks++
-			fails = 0
-			if oks >= recTh {
-				status = StatusNormal
+		pointIDs := make([]string, 0, len(samples))
+		var firstPointSeq int64
+		for _, sample := range samples {
+			pointID, pointSeq, err := applyMonitorTargetSample(ctx, tx, sample, now)
+			if err != nil {
+				return err
 			}
-		} else {
-			fails++
-			oks = 0
-			if fails >= failTh {
-				status = StatusAbnormal
+			if len(pointIDs) == 0 {
+				firstPointSeq = pointSeq
+			}
+			pointIDs = append(pointIDs, pointID.String())
+			if len(samples) == 1 {
+				out.PointID = pointID
 			}
 		}
-		fields := map[string]string{"status_class": sample.StatusClass, "error_class": sample.ErrorClass}
-		// 仅 K8s 采样会带稳定指纹，HTTP/TCP 的 diagnostic_fields 保持原样。
-		if sample.StateFingerprint != "" {
-			fields["state_fingerprint"] = sample.StateFingerprint
-		}
-		rawFields, _ := json.Marshal(fields)
-		raw := sample.Raw
-		if len(raw) == 0 {
-			raw = []byte(`{}`)
-		}
-		checkStatus := "FAILURE"
-		if sample.Success {
-			checkStatus = "SUCCESS"
-		}
-		pointID := uuid.New()
-		var pointSeq int64
-		err = tx.QueryRowContext(ctx, `
-			INSERT INTO system.service_monitor_points
-			(point_id, service_id, target_id, observed_at, received_at, check_status, raw_result, diagnostic_fields)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-			RETURNING point_seq`,
-			pointID, sample.ServiceID, sample.TargetID, sample.ObservedAt.UTC(), now, checkStatus, raw, rawFields).Scan(&pointSeq)
+		nextMonitor, err := aggregateMonitor(ctx, tx, serviceID, prevMonitor)
 		if err != nil {
 			return err
 		}
-		lastOK, lastFail := sql.NullTime{}, sql.NullTime{}
-		if sample.Success {
-			lastOK = sql.NullTime{Time: sample.ObservedAt.UTC(), Valid: true}
-		} else {
-			lastFail = sql.NullTime{Time: sample.ObservedAt.UTC(), Valid: true}
-		}
-		_, err = tx.ExecContext(ctx, `
-			UPDATE system.service_monitor_target_states
-			SET status=$2, consecutive_failures=$3, consecutive_successes=$4,
-			    last_check_at=$5, last_success_at=COALESCE($6::timestamptz, last_success_at),
-			    last_failure_at=COALESCE($7::timestamptz, last_failure_at), last_point_seq=$8, updated_at=$5
-			WHERE target_id=$1`,
-			sample.TargetID, status, fails, oks, now, lastOK, lastFail, pointSeq)
-		if err != nil {
+		if err := setSourceStatus(ctx, tx, serviceID, SourceMonitor, nextMonitor, now); err != nil {
 			return err
 		}
-		nextMonitor, err := aggregateMonitor(ctx, tx, sample.ServiceID, prevMonitor)
-		if err != nil {
-			return err
-		}
-		if err := setSourceStatus(ctx, tx, sample.ServiceID, SourceMonitor, nextMonitor, now); err != nil {
-			return err
-		}
-		out.PointID = pointID
 		out.MonitorStatus = nextMonitor
-		app, err := sourceStatus(ctx, tx, sample.ServiceID, SourceApp)
+		app, err := sourceStatus(ctx, tx, serviceID, SourceApp)
 		if err != nil {
 			return err
 		}
 		out.AppStatus = app
-		ep, err := lockActiveEpisode(ctx, tx, sample.ServiceID)
+		ep, err := lockActiveEpisode(ctx, tx, serviceID)
 		if err != nil {
 			return err
 		}
 		if ep == nil && (nextMonitor == StatusAbnormal || app == StatusAbnormal) {
-			ep, err = insertEpisode(ctx, tx, sample.ServiceID, SourceMonitor, now)
+			ep, err = insertEpisode(ctx, tx, serviceID, SourceMonitor, now)
 			if err != nil {
 				return err
+			}
+			// insertEpisode 默认以最新采样为起点；批量创建必须保留整批可见性。
+			if len(samples) > 1 {
+				if _, err := tx.ExecContext(ctx, `UPDATE system.episodes SET monitor_start_point_seq=$2 WHERE episode_id=$1`, ep.ID, firstPointSeq); err != nil {
+					return err
+				}
+				ep.MonitorStart = sql.NullInt64{Int64: firstPointSeq, Valid: true}
 			}
 			out.CreatedEpisode = true
 		}
@@ -174,12 +134,12 @@ func (s *Store) ApplyMonitorSample(ctx context.Context, sample MonitorSample) (A
 		open := nextMonitor == StatusAbnormal || (prevMonitor == StatusAbnormal && nextMonitor == StatusNormal)
 		var changedIDs []string
 		if open {
-			proj, err := loadProjection(ctx, tx, sample.ServiceID)
+			proj, err := loadProjection(ctx, tx, serviceID)
 			if err != nil {
 				return err
 			}
 			ep.Projection = proj
-			changedIDs = []string{pointID.String()}
+			changedIDs = pointIDs
 		}
 		if nextMonitor == StatusAbnormal {
 			ep.ResolutionPending = false
@@ -193,7 +153,97 @@ func (s *Store) ApplyMonitorSample(ctx context.Context, sample MonitorSample) (A
 		out.InputVersion = ep.InputVersion
 		return nil
 	})
+	if err != nil {
+		return ApplyResult{}, err
+	}
 	return out, err
+}
+
+// applyMonitorTargetSample 只推进一个目标；调用方在整批写完后统一聚合服务。
+func applyMonitorTargetSample(ctx context.Context, tx *sql.Tx, sample MonitorSample, now time.Time) (uuid.UUID, int64, error) {
+	var failTh, recTh int
+	var enabled bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT failure_threshold, recovery_threshold, enabled
+		FROM system.service_monitor_targets
+		WHERE target_id=$1 AND service_id=$2 AND deleted_at IS NULL`, sample.TargetID, sample.ServiceID).
+		Scan(&failTh, &recTh, &enabled)
+	if err == sql.ErrNoRows {
+		return uuid.Nil, 0, errCode("TARGET_NOT_FOUND", "monitor target not found", 404)
+	}
+	if err != nil {
+		return uuid.Nil, 0, err
+	}
+	if !enabled {
+		return uuid.Nil, 0, errCode("TARGET_DISABLED", "monitor target is disabled", 409)
+	}
+	var status string
+	var fails, oks int
+	err = tx.QueryRowContext(ctx, `
+		SELECT status, consecutive_failures, consecutive_successes
+		FROM system.service_monitor_target_states WHERE target_id=$1 FOR UPDATE`, sample.TargetID).
+		Scan(&status, &fails, &oks)
+	if err != nil {
+		return uuid.Nil, 0, err
+	}
+	if sample.ObservedAt.IsZero() {
+		sample.ObservedAt = now
+	}
+	if sample.Success {
+		oks++
+		fails = 0
+		if oks >= recTh {
+			status = StatusNormal
+		}
+	} else {
+		fails++
+		oks = 0
+		if fails >= failTh {
+			status = StatusAbnormal
+		}
+	}
+	fields := map[string]string{"status_class": sample.StatusClass, "error_class": sample.ErrorClass}
+	// 仅 K8s 采样会带稳定指纹，HTTP/TCP 的 diagnostic_fields 保持原样。
+	if sample.StateFingerprint != "" {
+		fields["state_fingerprint"] = sample.StateFingerprint
+	}
+	rawFields, _ := json.Marshal(fields)
+	raw := sample.Raw
+	if len(raw) == 0 {
+		raw = []byte(`{}`)
+	}
+	checkStatus := "FAILURE"
+	if sample.Success {
+		checkStatus = "SUCCESS"
+	}
+	pointID := uuid.New()
+	var pointSeq int64
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO system.service_monitor_points
+		(point_id, service_id, target_id, observed_at, received_at, check_status, raw_result, diagnostic_fields)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		RETURNING point_seq`,
+		pointID, sample.ServiceID, sample.TargetID, sample.ObservedAt.UTC(), now, checkStatus, raw, rawFields).Scan(&pointSeq)
+	if err != nil {
+		return uuid.Nil, 0, err
+	}
+	lastOK, lastFail := sql.NullTime{}, sql.NullTime{}
+	if sample.Success {
+		lastOK = sql.NullTime{Time: sample.ObservedAt.UTC(), Valid: true}
+	} else {
+		lastFail = sql.NullTime{Time: sample.ObservedAt.UTC(), Valid: true}
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE system.service_monitor_target_states
+		SET status=$2, consecutive_failures=$3, consecutive_successes=$4,
+		    last_check_at=$5, last_success_at=COALESCE($6::timestamptz, last_success_at),
+		    last_failure_at=COALESCE($7::timestamptz, last_failure_at), last_point_seq=$8, updated_at=$5
+		WHERE target_id=$1`,
+		sample.TargetID, status, fails, oks, now, lastOK, lastFail, pointSeq)
+	if err != nil {
+		return uuid.Nil, 0, err
+	}
+	return pointID, pointSeq, nil
 }
 
 // AppEvent 是应用或运维人员上报的一条事件。

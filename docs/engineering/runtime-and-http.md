@@ -56,7 +56,7 @@ Agent 的失败回调分两段：`error_code` 只放异常类型（服务端字�
 
 ## Kubernetes 工作负载观察
 
-范围只有 `Deployment` 和 `StatefulSet`，namespace 由 Go Backend 统一配置，不在 target 里保存。观察使用 client-go 单次 `Get`，不使用 Informer / Watch，也没有 `List` 权限。
+基础健康采集范围为 `Deployment` 和 `StatefulSet`，namespace 由 Go Backend 统一配置，不在 target 里保存。使用独立单协程固定轮询，将到期目标按资源类型和超时分组 `List`；不使用 Informer / Watch。具体选择和任务见 [Kubernetes 批量轮询与诊断工具](../design/kubernetes-polling-and-tools.md)。
 
 配置：
 
@@ -64,29 +64,43 @@ Agent 的失败回调分两段：`error_code` 只放异常类型（服务端字�
 |---|---|---|
 | `ALERTFLOW_K8S_ENABLED` | `false` | 是否启用 Kubernetes 工作负载监控。Compose 默认关闭 |
 | `ALERTFLOW_K8S_NAMESPACE` | `default` | 被观察工作负载所在 namespace |
+| `ALERTFLOW_K8S_MCP_TOKEN` | 空 | Java → Go 只读取证工具共享 token；空值关闭 provider 路由 |
 
-启用时 Go 使用 InClusterConfig 创建 client，不读取本地 kubeconfig。Kubernetes 清单里 Go 使用专用 ServiceAccount `alertflow-go`，Role 只授予 `apps` 组 `deployments`、`statefulsets` 的 `get`。没有集群却把开关打开时，启动日志会给出明确错误，K8s 目标的采样会按观察器自身错误处理，不会伪造工作负载故障。
+启用时 Go 使用 InClusterConfig 创建 client，不读取本地 kubeconfig。Kubernetes 清单里 Go 使用专用 ServiceAccount `alertflow-go`，Role 只授予工作负载 / ReplicaSet / Pod 的 get、list，以及 events 的 list 和 pods/log 的 get，无 watch、写操作或 Secrets 权限。清单内 namespace 默认 `alertflow`，与 Role 一致；裸进程默认仍为 `default`。没有集群却打开开关时，启动日志会给出明确错误，不会伪造工作负载故障。
 
 监控目标：
 
 - `target_type=KUBERNETES` 时，`address` 必须为空字符串，`config` 必须是 `{"resource_kind":"Deployment"|"StatefulSet","resource_name":"非空"}`。
 - `interval_ms`、`timeout_ms` 为 0 时补默认值 10000、3000 毫秒；失败/恢复阈值沿用原有的 `>0` 校验。
 
-worker 按 `TargetType` 显式分发到 HTTP、TCP、KUBERNETES 三种探测；遇到未知类型只记结构化错误日志并跳过，不会退化成 HTTP 探测。
+HTTP/TCP 继续由固定 worker 池处理，K8s 目标不进入这个池。K8s 每个目标保留自己的 `interval_ms`，同一轮到期目标按 namespace（观察器固定）、kind、timeout 合并。各组顺序完成完整分页，本轮结束后再计算下一次到期时间，不启动重叠轮次或补跑积压 tick。
+
+同一服务本轮的全部到期结果通过 `ApplyMonitorSamples` 在一个事务中更新，再聚合一次 MONITOR / Episode；任一到期目标本轮无法确定时，暂停该服务整批写入，其他服务继续。目标未到期时保留已有状态。
 
 状态判定：
 
 - `Deployment`：期望副本取 `spec.replicas`（为空视为 1）。期望为 0 视为健康；`availableReplicas >= desired` 健康；`Progressing=False` 且 reason 为 `ProgressDeadlineExceeded` 视为异常；其余副本不足视为异常，错误分类 `REPLICAS_UNAVAILABLE`。
 - `StatefulSet`：期望副本取 `spec.replicas`（为空视为 1）。期望为 0 视为健康；`readyReplicas >= desired` 健康；否则异常，错误分类 `REPLICAS_UNAVAILABLE`。不比较 `updatedReplicas`。
-- 资源不存在（API 返回 404）属于业务失败采样：错误分类 `RESOURCE_NOT_FOUND`，按失败阈值计数，可以形成 Episode。
+- 控制器 `observedGeneration < generation` 时，本轮跳过该目标有效采样，避免旧副本或旧发布失败确认异常 / 恢复。
+- 完整 List 成功且确实找不到已配置对象时，产生 `RESOURCE_NOT_FOUND` 业务失败采样，按失败阈值计数；分页未完成或查询失败不能据此判断资源缺失。
 
-观察器自身错误（RBAC 拒绝、网络错误、超时、429/5xx、client 未初始化）不算业务失败：不调用 `ApplyMonitorSample`、不增加连续失败计数、不创建 Episode，`last_check_at` 也不更新，只写结构化日志。这样 Kubernetes API 抖动不会被记成工作负载故障。
+观察器自身错误（RBAC 拒绝、网络错误、超时、429/5xx、client 未初始化）不算业务失败：不提交该服务本轮采样，不推进连续失败 / 恢复次数或 `last_check_at`，只写结构化日志。UNKNOWN 不作为 NORMAL；本改造不把采集错误伪造为另一种应用异常。
 
-`raw_result` 只保存精简证据：kind、name、desired、ready、available、updated、conditions、observed_at。`diagnostic_fields` 写入 `status_class`、`error_class` 和 `state_fingerprint`。
+`raw_result` 保存精简证据：kind、name、namespace、UID、generation / observed_generation、desired、ready、available、updated、conditions、observed_at。`diagnostic_fields` 写入 `status_class`、`error_class` 和 `state_fingerprint`。
 
 `StateFingerprint` 是 `MonitorSample` 上的字符串字段，会写入 `diagnostic_fields`、参与 `MonitorField` 和输入哈希。指纹包含目标类型、归一化后的失败原因、期望副本、Ready/Available 等状态，不包含 `resourceVersion`、UID、时间戳和 labels。因此仅有 `resourceVersion` 变化不会产生新的输入版本；从 1/3 变为 2/3 这类状态变化会产生新版本。
 
-局限：单 namespace、单集群，只读 `Deployment` / `StatefulSet`，不观察 Pod、Node 或容器指标。
+局限：单 namespace、单集群；健康采集不额外读取 Pod、日志、节点或指标。采集失败保留最后确认的来源状态，不新增采集状态 UI 或跨来源有效期政策；运维应关注采集错误和最后采样时间。
+
+## Kubernetes MCP 取证
+
+启用 K8s 和共享 token 后，Go 的 `POST /internal/mcp/kubernetes` 提供只读 MCP JSON-RPC。Java 配置 `INTEGRATION_MCP_UPSTREAMS=kubernetes=http://alertflow:8080/internal/mcp/kubernetes`，用相同 `ALERTFLOW_K8S_MCP_TOKEN` 访问 Go。Agent → Java 继续使用现有 `ALERTFLOW_MCP_TOKEN` / `ALERTFLOW_MAIN_MCP_TOKEN`，这对 token 应与 Java → Go 的 token 不同。
+
+主 Agent 可按需调用 `kubernetes.get_workloads`、`list_pods`、`get_events`、`get_logs`；先查询工作负载获得可信 target_id，再指定该目标的 Pod / 容器。原始 schema 包含运行时 `_context`，Agent 给模型的 schema 剥离该字段；实际调用由运行时强制注入任务编号、故障编号、代次和输入版本。Go 校验活动诊断任务及租约，只允许访问所属服务当前启用的目标；Pod 通过控制者 UID 关联。Knowledge Agent 不默认授予 K8s 工具。
+
+日志默认最近 100 行、600 秒，最多 500 行、3600 秒、64 KiB；同名 Pod 读取期间被重建则丢弃结果并提示重查。工具有独立并发上限和十秒总预算，集合超过上限明确报错而不返回伪完整结果。工具查询只作为诊断证据，不写健康状态或采样计数；工具不可用时 Agent 记录未知并可继续诊断。
+
+故障触发仍为 APP 异常 OR MONITOR 异常。两路都明确 NORMAL 才进入恢复待处理；最终诊断输入处理完成、无执行中的诊断任务后才 RESOLVED 并启动归档；归档任务成功才 ARCHIVED。应用没有上报恢复不能用“没有新告警”代替 NORMAL。
 
 ## FastAPI
 

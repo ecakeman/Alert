@@ -20,6 +20,7 @@ import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 @Component
 public class McpGateway {
@@ -40,13 +41,14 @@ public class McpGateway {
     }
 
     public Mono<ServerResponse> handle(ServerRequest request) {
-        return request.bodyToMono(String.class).defaultIfEmpty("").flatMap(body -> {
-            try {
-                return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(dispatch(request.headers().firstHeader("authorization"), body));
-            } catch (Exception error) {
-                return ServerResponse.status(401).contentType(MediaType.APPLICATION_JSON).bodyValue("{\"error\":\"" + error.getMessage() + "\"}");
-            }
-        });
+        String authorization = request.headers().firstHeader("authorization");
+        return request.bodyToMono(String.class).defaultIfEmpty("").flatMap(body ->
+                Mono.fromCallable(() -> dispatch(authorization, body))
+                        // 上游使用阻塞 HttpClient，不能占用 WebFlux 事件循环。
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .flatMap(response -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON).bodyValue(response))
+                        .onErrorResume(error -> ServerResponse.status(401).contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(Map.of("error", "unauthorized or invalid MCP request"))));
     }
 
     public String dispatch(String authorization, String body) throws Exception {
@@ -93,12 +95,20 @@ public class McpGateway {
             }
             String provider = name.substring(0, dot);
             String tool = name.substring(dot + 1);
+            JsonNode arguments = rpc.path("params").get("arguments");
+            if (arguments == null) {
+                arguments = json.createObjectNode();
+            }
+            if (!arguments.isObject()) {
+                response.set("error", error(-32602, "tool arguments must be an object"));
+                return json.writeValueAsString(response);
+            }
             try {
-                String text = clients.call(provider, tool, rpc.path("params").path("arguments").toString());
-                ObjectNode result = response.putObject("result");
-                result.putArray("content").addObject().put("type", "text").put("text", text);
-                result.put("isError", false);
+                response.set("result", clients.call(provider, tool, arguments));
             } catch (Exception error) {
+                if (error instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 response.set("error", error(-32002, "provider unavailable"));
             }
             return json.writeValueAsString(response);

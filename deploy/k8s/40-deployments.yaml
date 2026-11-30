@@ -67,6 +67,12 @@ spec:
                 secretKeyRef:
                   name: alertflow-secrets
                   key: ALERTFLOW_KAFKA_BROKERS
+            - name: ALERTFLOW_K8S_MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: alertflow-secrets
+                  key: ALERTFLOW_K8S_MCP_TOKEN
+                  optional: true
           livenessProbe:
             httpGet:
               path: /healthz
@@ -151,6 +157,12 @@ spec:
                 secretKeyRef:
                   name: alertflow-secrets
                   key: ALERTFLOW_MAIN_MCP_TOKEN
+                  optional: true
+            - name: ALERTFLOW_K8S_MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: alertflow-secrets
+                  key: ALERTFLOW_K8S_MCP_TOKEN
                   optional: true
             # Knowledge Agent 不做本期部署；未启用时可省略这三个键（optional）。
             - name: KNOWLEDGE_A2A_TOKEN

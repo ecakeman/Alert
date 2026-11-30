@@ -13,14 +13,13 @@ import (
 
 	"github.com/ecakeman/alertflow/backend/internal/system"
 	appsv1 "k8s.io/api/apps/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
 
-// K8sObserver 用 client-go 直接 Get Deployment/StatefulSet 做健康探测。
-// 只读 Get，不使用 Informer / Watch，也不做本地缓存。
+// K8sObserver 按资源类型和超时批量 List 工作负载。
+// 不使用 Informer / Watch；每轮结果只用于本轮采样。
 type K8sObserver struct {
 	namespace string
 	client    kubernetes.Interface
@@ -57,6 +56,20 @@ func NewK8sObserver(enabled bool, namespace string, log *slog.Logger) *K8sObserv
 	return o
 }
 
+// KubernetesClient 供只读诊断工具复用观察器的集群身份和命名空间。
+func (o *K8sObserver) KubernetesClient() (kubernetes.Interface, string, error) {
+	if o == nil {
+		return nil, "", errors.New("kubernetes observer is disabled")
+	}
+	if o.initErr != nil {
+		return nil, o.namespace, o.initErr
+	}
+	if o.client == nil {
+		return nil, o.namespace, errors.New("kubernetes observer is not initialized")
+	}
+	return o.client, o.namespace, nil
+}
+
 // evidenceCondition 是 raw_result 中保留的重要 condition。
 type evidenceCondition struct {
 	Type   string `json:"type"`
@@ -66,73 +79,165 @@ type evidenceCondition struct {
 
 // k8sEvidence 是写入 raw_result 的精简证据，不包含完整对象。
 type k8sEvidence struct {
-	Kind       string              `json:"kind"`
-	Name       string              `json:"name"`
-	Desired    int32               `json:"desired"`
-	Ready      int32               `json:"ready"`
-	Available  int32               `json:"available"`
-	Updated    int32               `json:"updated"`
-	Conditions []evidenceCondition `json:"conditions"`
-	ObservedAt time.Time           `json:"observed_at"`
+	Kind               string              `json:"kind"`
+	Name               string              `json:"name"`
+	Namespace          string              `json:"namespace"`
+	UID                string              `json:"uid,omitempty"`
+	Generation         int64               `json:"generation"`
+	ObservedGeneration int64               `json:"observed_generation"`
+	Desired            int32               `json:"desired"`
+	Ready              int32               `json:"ready"`
+	Available          int32               `json:"available"`
+	Updated            int32               `json:"updated"`
+	Conditions         []evidenceCondition `json:"conditions"`
+	ObservedAt         time.Time           `json:"observed_at"`
 }
 
-// Probe 执行一次 Kubernetes 采样。只有业务状态（含 404）返回采样结果，
-// 观察器自身异常通过 error 返回，由调度器跳过写库。
+// K8sResult 区分有效业务采样与本轮不能确定的观察结果。
+// Err 非空时禁止将 Sample 写成成功或失败采样。
+type K8sResult struct {
+	Target system.DueTarget
+	Sample system.MonitorSample
+	Err    error
+}
+
+type k8sGroupKey struct {
+	kind    string
+	timeout time.Duration
+}
+
+const k8sListPageSize int64 = 500
+
+// Probe 保留单目标调用入口；运行时调度使用 ProbeBatch 合并请求。
 func (o *K8sObserver) Probe(ctx context.Context, target system.DueTarget) (system.MonitorSample, error) {
-	sample := system.MonitorSample{
-		ServiceID: target.ServiceID, TargetID: target.TargetID, ObservedAt: time.Now().UTC(),
-	}
-	if o == nil || o.client == nil {
-		if o != nil && o.initErr != nil {
-			return sample, fmt.Errorf("kubernetes observer is not initialized: %w", o.initErr)
+	result := o.ProbeBatch(ctx, []system.DueTarget{target})[0]
+	return result.Sample, result.Err
+}
+
+// ProbeBatch 将到期目标按 kind 和 timeout 合并；namespace 由观察器固定。
+// 每个组完整读取同一 List 的所有页后才产生采样，失败不会产生部分业务结果。
+func (o *K8sObserver) ProbeBatch(ctx context.Context, targets []system.DueTarget) []K8sResult {
+	results := make([]K8sResult, len(targets))
+	_, _, initErr := o.KubernetesClient()
+	groups := make(map[k8sGroupKey][]int)
+	configs := make([]system.KubernetesTargetConfig, len(targets))
+	for i, target := range targets {
+		results[i].Target = target
+		results[i].Sample = system.MonitorSample{ServiceID: target.ServiceID, TargetID: target.TargetID}
+		if initErr != nil {
+			results[i].Err = initErr
+			continue
 		}
-		return sample, errors.New("kubernetes observer is not initialized")
+		if target.TargetType != "KUBERNETES" {
+			results[i].Err = fmt.Errorf("unsupported batch target type %q", target.TargetType)
+			continue
+		}
+		cfg, err := system.ParseKubernetesTargetConfig(target.Config)
+		if err != nil {
+			results[i].Err = fmt.Errorf("invalid kubernetes target config: %w", err)
+			continue
+		}
+		configs[i] = cfg
+		key := k8sGroupKey{kind: cfg.ResourceKind, timeout: target.Timeout}
+		groups[key] = append(groups[key], i)
 	}
-	cfg, err := system.ParseKubernetesTargetConfig(target.Config)
-	if err != nil {
-		return sample, fmt.Errorf("invalid kubernetes target config: %w", err)
+	keys := make([]k8sGroupKey, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
 	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].kind != keys[j].kind {
+			return keys[i].kind < keys[j].kind
+		}
+		return keys[i].timeout < keys[j].timeout
+	})
+	for _, key := range keys {
+		observedAt := time.Now().UTC()
+		evidence, err := o.listGroup(ctx, key, observedAt)
+		for _, i := range groups[key] {
+			results[i].Sample.ObservedAt = observedAt
+			if err != nil {
+				results[i].Err = err
+				continue
+			}
+			cfg := configs[i]
+			ev, exists := evidence[cfg.ResourceName]
+			if !exists {
+				results[i].Sample = resourceMissingSample(results[i].Sample, cfg, o.namespace)
+				continue
+			}
+			// 控制器尚未处理新 spec 时，旧的副本/失败状态不能用于确认异常或恢复。
+			if ev.Generation > ev.ObservedGeneration {
+				results[i].Err = fmt.Errorf("kubernetes %s/%s awaiting observed generation: current=%d observed=%d",
+					cfg.ResourceKind, cfg.ResourceName, ev.Generation, ev.ObservedGeneration)
+				continue
+			}
+			results[i].Sample = sampleFromEvidence(results[i].Sample, ev)
+		}
+	}
+	return results
+}
+
+func (o *K8sObserver) listGroup(ctx context.Context, key k8sGroupKey, observedAt time.Time) (map[string]k8sEvidence, error) {
 	callCtx := ctx
-	if target.Timeout > 0 {
+	if key.timeout > 0 {
 		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, target.Timeout)
+		callCtx, cancel = context.WithTimeout(ctx, key.timeout)
 		defer cancel()
 	}
-	switch cfg.ResourceKind {
-	case "Deployment":
-		obj, err := o.client.AppsV1().Deployments(o.namespace).Get(callCtx, cfg.ResourceName, metav1.GetOptions{})
-		if err != nil {
-			return o.apiErrorSample(sample, cfg, err)
+	evidence := make(map[string]k8sEvidence)
+	options := metav1.ListOptions{Limit: k8sListPageSize}
+	for {
+		var next string
+		var err error
+		switch key.kind {
+		case "Deployment":
+			var objects *appsv1.DeploymentList
+			objects, err = o.client.AppsV1().Deployments(o.namespace).List(callCtx, options)
+			if err == nil {
+				for i := range objects.Items {
+					ev := EvaluateDeployment(&objects.Items[i], observedAt)
+					evidence[ev.Name] = ev
+				}
+				next = objects.Continue
+			}
+		case "StatefulSet":
+			var objects *appsv1.StatefulSetList
+			objects, err = o.client.AppsV1().StatefulSets(o.namespace).List(callCtx, options)
+			if err == nil {
+				for i := range objects.Items {
+					ev := EvaluateStatefulSet(&objects.Items[i], observedAt)
+					evidence[ev.Name] = ev
+				}
+				next = objects.Continue
+			}
+		default:
+			return nil, fmt.Errorf("unsupported kubernetes resource_kind %q", key.kind)
 		}
-		ev := EvaluateDeployment(obj, sample.ObservedAt)
-		return sampleFromEvidence(sample, ev), nil
-	case "StatefulSet":
-		obj, err := o.client.AppsV1().StatefulSets(o.namespace).Get(callCtx, cfg.ResourceName, metav1.GetOptions{})
 		if err != nil {
-			return o.apiErrorSample(sample, cfg, err)
+			return nil, fmt.Errorf("kubernetes list %s in namespace %s: %w", key.kind, o.namespace, err)
 		}
-		ev := EvaluateStatefulSet(obj, sample.ObservedAt)
-		return sampleFromEvidence(sample, ev), nil
-	default:
-		return sample, fmt.Errorf("unsupported kubernetes resource_kind %q", cfg.ResourceKind)
+		if next == "" {
+			return evidence, nil
+		}
+		if next == options.Continue {
+			return nil, fmt.Errorf("kubernetes list %s returned a repeated continuation token", key.kind)
+		}
+		options.Continue = next
 	}
 }
 
-// apiErrorSample 把 404 映射为业务失败采样，其余归为观察器错误。
-func (o *K8sObserver) apiErrorSample(sample system.MonitorSample, cfg system.KubernetesTargetConfig, err error) (system.MonitorSample, error) {
-	if apierrors.IsNotFound(err) {
-		ev := k8sEvidence{
-			Kind: cfg.ResourceKind, Name: cfg.ResourceName,
-			Conditions: []evidenceCondition{}, ObservedAt: sample.ObservedAt,
-		}
-		sample.Success = false
-		sample.StatusClass = "unhealthy"
-		sample.ErrorClass = "RESOURCE_NOT_FOUND"
-		sample.Raw = mustEvidenceJSON(ev)
-		sample.StateFingerprint = fingerprint(ev, false, "RESOURCE_NOT_FOUND")
-		return sample, nil
+func resourceMissingSample(sample system.MonitorSample, cfg system.KubernetesTargetConfig, namespace string) system.MonitorSample {
+	ev := k8sEvidence{
+		Kind: cfg.ResourceKind, Name: cfg.ResourceName, Namespace: namespace,
+		Conditions: []evidenceCondition{}, ObservedAt: sample.ObservedAt,
 	}
-	return sample, fmt.Errorf("kubernetes get %s/%s: %w", cfg.ResourceKind, cfg.ResourceName, err)
+	sample.Success = false
+	sample.StatusClass = "unhealthy"
+	sample.ErrorClass = "RESOURCE_NOT_FOUND"
+	sample.Raw = mustEvidenceJSON(ev)
+	sample.StateFingerprint = fingerprint(ev, false, "RESOURCE_NOT_FOUND")
+	return sample
 }
 
 func sampleFromEvidence(sample system.MonitorSample, ev k8sEvidence) system.MonitorSample {
@@ -160,7 +265,8 @@ func EvaluateDeployment(dep *appsv1.Deployment, observedAt time.Time) k8sEvidenc
 		desired = *dep.Spec.Replicas
 	}
 	ev := k8sEvidence{
-		Kind: "Deployment", Name: dep.Name, Desired: desired,
+		Kind: "Deployment", Name: dep.Name, Namespace: dep.Namespace, UID: string(dep.UID),
+		Generation: dep.Generation, ObservedGeneration: dep.Status.ObservedGeneration, Desired: desired,
 		Ready: dep.Status.ReadyReplicas, Available: dep.Status.AvailableReplicas,
 		Updated: dep.Status.UpdatedReplicas, ObservedAt: observedAt,
 	}
@@ -179,7 +285,8 @@ func EvaluateStatefulSet(sts *appsv1.StatefulSet, observedAt time.Time) k8sEvide
 		desired = *sts.Spec.Replicas
 	}
 	ev := k8sEvidence{
-		Kind: "StatefulSet", Name: sts.Name, Desired: desired,
+		Kind: "StatefulSet", Name: sts.Name, Namespace: sts.Namespace, UID: string(sts.UID),
+		Generation: sts.Generation, ObservedGeneration: sts.Status.ObservedGeneration, Desired: desired,
 		Ready: sts.Status.ReadyReplicas, Available: sts.Status.AvailableReplicas,
 		Updated: sts.Status.UpdatedReplicas, ObservedAt: observedAt,
 	}
