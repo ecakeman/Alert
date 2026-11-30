@@ -1,0 +1,40 @@
+# AlertFlow Kubernetes 应用清单 10：最小 RBAC
+#
+# Go 在本 namespace 批量轮询工作负载，并按诊断工具请求读取关联 Pod/事件/有限日志。
+# 不授予 watch、写操作、Secrets、节点或跨 namespace 权限。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: alertflow-k8s-reader
+  namespace: alertflow
+  labels:
+    app.kubernetes.io/part-of: alertflow
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: alertflow-go-k8s-reader
+  namespace: alertflow
+  labels:
+    app.kubernetes.io/part-of: alertflow
+subjects:
+  - kind: ServiceAccount
+    name: alertflow-go
+    namespace: alertflow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: alertflow-k8s-reader

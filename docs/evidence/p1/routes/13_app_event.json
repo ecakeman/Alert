@@ -1,7 +1,0 @@
-{
-  "error": {
-    "code": "ALREADY_EXISTS",
-    "message": "resource already exists",
-    "request_id": "<hex32>"
-  }
-}
