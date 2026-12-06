@@ -1,6 +1,8 @@
 """Run against disposable services with the Knowledge image and its upstream code."""
 import json
+import logging
 import os
+import socket
 import threading
 import time
 import uuid
@@ -43,6 +45,22 @@ def upload(api, space, content, doc=None):
     return result.json()
 
 
+def test_health_detects_database_outage_and_recovers(api, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app import db
+
+    def disconnected():
+        raise OperationalError(None, None, ConnectionError('test database offline'))
+
+    with monkeypatch.context() as outage:
+        outage.setattr(db._readiness_engine, 'connect', disconnected)
+        response = api.get('/health')
+        assert response.status_code == 503
+        assert response.json() == {'status': 'database_unavailable'}
+    response = api.get('/health')
+    assert response.status_code == 200 and response.json() == {'status': 'ok'}
+
+
 def test_upload_keyword_retrieval_and_a2a_replay(api):
     space = uuid.uuid4().hex
     uploaded = upload(api, space, '# 连接池\ncheckout timeout and connection pool waiters')
@@ -81,7 +99,7 @@ def test_vector_replay_scope_and_reverse_publication(api, monkeypatch):
     monkeypatch.setenv('KNOWLEDGE_CHROMA_PREFIX', f'kg-test-{space}')
     monkeypatch.setattr(settings, 'embed_api_key', 'synthetic')
     monkeypatch.setattr(settings, 'embed_dim', 3)
-    def vectors(texts):
+    def vectors(texts, *, model):
         return [[1., 0., 0.] if 'oldpool' in value else [0.8, 0.2, 0.] for value in texts]
     monkeypatch.setattr(knowledge_chunks, 'embed_texts', vectors)
     v1 = upload(api, space, '# old\noldpool oldpool')
@@ -105,7 +123,7 @@ def test_vector_replay_scope_and_reverse_publication(api, monkeypatch):
         conn.execute(text('UPDATE ingestion_job SET lease_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=:i'), {'i': second[0]})
         retried = ingest_jobs.claim(conn, 'new', 5)
     assert retried[2] == 2
-    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda _: pytest.fail('prepared vectors were recomputed'))
+    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda _, **kwargs: pytest.fail('prepared vectors were recomputed'))
     ingest(v2, 'new', 2)
     assert chroma_store.collection().count() == count
     with engine.begin() as conn:
@@ -126,7 +144,7 @@ def test_terminal_vector_delivery_keeps_last_ready_and_clears_outbox(api, monkey
     monkeypatch.setattr(settings, 'embed_api_key', 'synthetic')
     monkeypatch.setattr(settings, 'embed_dim', 3)
     monkeypatch.setattr(settings, 'knowledge_ingest_max_attempts', 1)
-    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda items: [[1., 0., 0.] for _ in items])
+    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda items, *, model: [[1., 0., 0.] for _ in items])
 
     def unavailable(*args, **kwargs):
         raise ConnectionError('simulated unreachable Chroma')
@@ -144,7 +162,8 @@ def test_terminal_vector_delivery_keeps_last_ready_and_clears_outbox(api, monkey
         assert pending == 0
 
 
-def test_vector_retrieval_via_embedding_http_client(api, monkeypatch):
+@pytest.fixture
+def embedding_http(monkeypatch):
     calls = []
 
     class EmbedHTTP(BaseHTTPRequestHandler):
@@ -162,27 +181,94 @@ def test_vector_retrieval_via_embedding_http_client(api, monkeypatch):
             self.end_headers()
             self.wfile.write(response)
 
-    space = uuid.uuid4().hex
     with ThreadingHTTPServer(('127.0.0.1', 0), EmbedHTTP) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            monkeypatch.setenv('KNOWLEDGE_CHROMA_PREFIX', f'kg-test-http-{space}')
+            monkeypatch.setenv('KNOWLEDGE_CHROMA_PREFIX', f'kg-test-http-{uuid.uuid4().hex}')
             monkeypatch.setattr(settings, 'embed_base_url', f'http://127.0.0.1:{server.server_port}/v1')
             monkeypatch.setattr(settings, 'embed_api_key', 'synthetic-local-http')
             monkeypatch.setattr(settings, 'embed_model', 'synthetic-http')
             monkeypatch.setattr(settings, 'embed_dim', 3)
-            monkeypatch.setattr(settings, 'enable_hybrid', False)
-            relevant = upload(api, space, '# a\nneedle')
-            upload(api, space, '# b\nviolet')
-            assert jobs.claim_once() and jobs.claim_once()
-            body = {'jsonrpc': '2.0', 'id': 'probe', 'method': 'message/send', 'params': {
-                'invocationId': space, 'knowledgeSpaceIds': [space], 'query': 'unrelated', 'constraints': {'topK': 1}}}
-            response = api.post('/', json=body)
-            assert response.status_code == 200, response.text
-            results = response.json()['result']['message']['parts'][0]['data']['results']
-            assert [row['documentVersionId'] for row in results] == [str(relevant['version_id'])]
-            assert len(calls) >= 3 and set(calls) == {('/v1/embeddings', 'synthetic-http', 3)}
+            yield calls
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def search_request(api, space, query):
+    body = {'jsonrpc': '2.0', 'id': 'probe', 'method': 'message/send', 'params': {
+        'invocationId': uuid.uuid4().hex, 'knowledgeSpaceIds': [space], 'query': query, 'constraints': {'topK': 1}}}
+    return api.post('/', json=body)
+
+
+def result_versions(response):
+    assert response.status_code == 200, response.text
+    return [row['documentVersionId'] for row in response.json()['result']['message']['parts'][0]['data']['results']]
+
+
+def test_vector_retrieval_via_embedding_http_client(api, monkeypatch, embedding_http):
+    space = uuid.uuid4().hex
+    monkeypatch.setattr(settings, 'enable_hybrid', False)
+    relevant = upload(api, space, '# a\nneedle')
+    upload(api, space, '# b\nviolet')
+    assert jobs.claim_once() and jobs.claim_once()
+    assert result_versions(search_request(api, space, 'unrelated')) == [str(relevant['version_id'])]
+    assert len(embedding_http) >= 3 and set(embedding_http) == {('/v1/embeddings', 'synthetic-http', 3)}
+
+
+def test_a2a_hybrid_chroma_outage_and_recovery(api, monkeypatch, embedding_http, stalled_chroma, caplog):
+    space = uuid.uuid4().hex
+    keyword = 'pump' + uuid.uuid4().hex
+    document = upload(api, space, f'# pressure\n{keyword}')
+    assert jobs.claim_once()
+    expected = [str(document['version_id'])]
+    assert api.get(f'/jobs/{document["job_id"]}').json()['status'] == 'READY'
+    assert result_versions(search_request(api, space, 'unrelated')) == expected  # Vector-only hit.
+    caplog.set_level(logging.INFO, logger='app.retrieval.service')
+
+    # Bound but not listening: a real, reserved loopback port returns connection refused.
+    with socket.socket() as reserved, monkeypatch.context() as outage:
+        reserved.bind(('127.0.0.1', 0))
+        outage.setenv('CHROMA_URL', f'http://127.0.0.1:{reserved.getsockname()[1]}')
+        assert result_versions(search_request(api, space, keyword)) == expected
+        assert result_versions(search_request(api, space, 'unrelated')) == []
+        assert 'ConnectError, using BM25' in caplog.text
+        outage.setattr(settings, 'enable_hybrid', False)
+        assert search_request(api, space, keyword).status_code == 502
+
+    with monkeypatch.context() as outage:
+        outage.setenv('CHROMA_URL', stalled_chroma[0])
+        outage.setenv('CHROMA_HTTP_TIMEOUT_SECONDS', '0.15')
+        assert result_versions(search_request(api, space, keyword)) == expected
+        assert 'ReadTimeout, using BM25' in caplog.text
+
+    # A responding collection without visible candidates does not mark the process recovered.
+    assert result_versions(search_request(api, 'other-' + space, keyword)) == []
+    assert 'search recovered' not in caplog.text
+    assert result_versions(search_request(api, space, 'unrelated')) == expected
+    assert 'search recovered with MySQL-published vector candidates' in caplog.text
+
+
+@pytest.mark.parametrize(('status', 'expected_status'), [(503, 200), (401, 502)])
+def test_a2a_hybrid_chroma_http_status(api, embedding_http, monkeypatch, status, expected_status):
+    class UnavailableHTTP(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_error(status)
+
+    space = uuid.uuid4().hex
+    keyword = 'gaugetag' + space
+    document = upload(api, space, '# gauge\n' + keyword)
+    assert jobs.claim_once()
+    with ThreadingHTTPServer(('127.0.0.1', 0), UnavailableHTTP) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setenv('CHROMA_URL', f'http://127.0.0.1:{server.server_port}')
+            response = search_request(api, space, keyword)
+            assert response.status_code == expected_status
+            if expected_status == 200:
+                assert result_versions(response) == [str(document['version_id'])]
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -257,7 +343,7 @@ def test_stalled_chroma_releases_lease_and_retry_publishes(api, monkeypatch, sta
     monkeypatch.setenv('KNOWLEDGE_CHROMA_PREFIX', f'kg-test-retry-{space}')
     monkeypatch.setattr(settings, 'embed_dim', 3)
     monkeypatch.setattr(settings, 'embed_api_key', 'synthetic')
-    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda items: [[1., 0., 0.] for _ in items])
+    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda items, *, model: [[1., 0., 0.] for _ in items])
     upload_result = upload(api, space, '# timeout recovery\nPreserve chunk IDs')
     job_id = upload_result['job_id']
     with monkeypatch.context() as stalled:
@@ -271,7 +357,7 @@ def test_stalled_chroma_releases_lease_and_retry_publishes(api, monkeypatch, sta
         job = conn.execute(text('SELECT status, lease_until, attempts FROM ingestion_job WHERE id=:id'), {'id': job_id}).one()
         assert job == ('PENDING', None, 1)
         conn.execute(text('UPDATE ingestion_job SET next_retry_at=NULL WHERE id=:id'), {'id': job_id})
-    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda items: pytest.fail('retry recomputed embeddings'))
+    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda items, **kwargs: pytest.fail('retry recomputed embeddings'))
     assert jobs.claim_once()
     assert api.get(f'/jobs/{job_id}').json()['status'] == 'READY'
     assert chroma_store.collection().count() == 1
@@ -289,3 +375,88 @@ def test_stalled_chroma_releases_lease_and_retry_publishes(api, monkeypatch, sta
     sdk.create_collection(name=other_name, embedding_function=None, configuration={'hnsw': {'space': 'l2'}})
     with pytest.raises(ValueError, match='requires cosine distance'):
         chroma_store.collection(other_name)
+
+
+def test_existing_handle_recovers_after_same_name_collection_restore(api, monkeypatch):
+    import chromadb
+
+    space = uuid.uuid4().hex
+    origin = urlsplit(os.environ['CHROMA_URL'])
+    sdk = chromadb.HttpClient(host=origin.hostname, port=origin.port or (443 if origin.scheme == 'https' else 80),
+                              ssl=origin.scheme == 'https')
+    model = 'synthetic-db-model-' + space
+    monkeypatch.setenv('KNOWLEDGE_CHROMA_PREFIX', f'kg-test-restore-{space}')
+    monkeypatch.setattr(settings, 'embed_dim', 3)
+    monkeypatch.setattr(settings, 'embed_api_key', 'synthetic')
+    monkeypatch.setattr(knowledge_chunks, 'embed_texts', lambda rows, *, model: [[1., 0., 0.] for _ in rows])
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO system_config (`key`,`value`) VALUES ('embed.model',:model)"), {'model': model})
+    try:
+        index = chroma_store.collection_name()
+        assert index == chroma_store.collection_name(model) and index != chroma_store.collection_name(settings.embed_model)
+        uploaded = upload(api, space, '# first\nrecover from durable SQL')
+        assert jobs.claim_once()
+        hits = store.vector_search([1., 0., 0.], knowledge_space_ids=[space])
+        assert len(hits) == 1
+        key = f'{uploaded["version_id"]}:{hits[0].chunk_id}'
+        payload = {'ids': [key], 'embeddings': [[1., 0., 0.]], 'metadatas': [{'space': space}]}
+        handle = chroma_store.collection(index)
+        assert handle.count() == 1
+
+        def recreate(space_metric='cosine'):
+            old_id = sdk.get_collection(index, embedding_function=None).id
+            sdk.delete_collection(index)
+            replacement = sdk.create_collection(index, configuration={'hnsw': {'space': space_metric}}, embedding_function=None)
+            assert replacement.id != old_id
+            return replacement
+
+        recreate().upsert(**payload)
+        assert handle.count() == 1
+        recreate().upsert(**payload)
+        result = handle.query(query_embeddings=[[1., 0., 0.]], where={'space': space}, n_results=1, include=['distances'])
+        assert result['ids'] == [[key]]
+        replacement = recreate()
+        handle.upsert(**payload)
+        assert replacement.get()['ids'] == [key]
+        assert [hit.chunk_id for hit in store.vector_search([1., 0., 0.], knowledge_space_ids=[space])] == [hits[0].chunk_id]
+
+        # Even matching vector IDs cannot grant visibility under another embedding model.
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE system_config SET `value`=:model WHERE `key`='embed.model'"), {'model': model + '-next'})
+        assert chroma_store.collection_name() == chroma_store.collection_name(model + '-next')
+        chroma_store.collection().upsert(**payload)
+        assert store.vector_search([1., 0., 0.], knowledge_space_ids=[space]) == []
+        # An in-flight query whose embedding used the previous model also fails SQL validation.
+        assert store.vector_search([1., 0., 0.], knowledge_space_ids=[space], model=model) == []
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE system_config SET `value`=:model WHERE `key`='embed.model'"), {'model': model})
+            conn.execute(text('UPDATE document SET current_version_id=NULL WHERE id=:id'), {'id': uploaded['document_id']})
+        assert store.vector_search([1., 0., 0.], knowledge_space_ids=[space]) == []
+        recreate('l2')
+        with pytest.raises(ValueError, match='requires cosine distance'):
+            handle.count()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM system_config WHERE `key`='embed.model' AND `value` IN (:first,:second)"),
+                         {'first': model, 'second': model + '-next'})
+
+
+@pytest.mark.parametrize(('status', 'attempts'), [(404, 2), (503, 1)])
+def test_existing_handle_limits_retries(monkeypatch, status, attempts):
+    operation_calls = []
+    resolved = []
+
+    def respond(request):
+        if request.url.path.endswith('/collections'):
+            resolved.append(str(uuid.uuid4()))
+            return httpx.Response(200, json={'id': resolved[-1], 'configuration_json': {'hnsw': {'space': 'cosine'}}})
+        operation_calls.append(request.url.path)
+        return httpx.Response(status)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(chroma_store, '_HTTP', client)
+        handle = chroma_store.collection('kg-test-limits-' + uuid.uuid4().hex)
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            handle.count()
+        assert failure.value.response.status_code == status
+        assert len(operation_calls) == len(resolved) == attempts

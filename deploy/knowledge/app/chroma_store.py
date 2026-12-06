@@ -3,7 +3,7 @@ import atexit
 import hashlib
 import math
 import os
-from dataclasses import dataclass
+import threading
 from functools import lru_cache
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -11,6 +11,7 @@ from uuid import UUID
 import httpx
 
 from app.config import settings
+from app.embedding_model import current_model
 from app.runtime_config import cfg
 
 
@@ -19,28 +20,50 @@ _HTTP = httpx.Client()
 atexit.register(_HTTP.close)
 
 
-@dataclass(frozen=True)
 class _Collection:
-    url: str
-    timeout: httpx.Timeout
+    def __init__(self, base: str, name: str, timeout: httpx.Timeout):
+        self.base = base
+        self.name = name
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._url = self._resolve()
+
+    def _resolve(self) -> str:
+        response = _HTTP.post(self.base, timeout=self.timeout, json={
+            'name': self.name, 'get_or_create': True, 'configuration': {'hnsw': {'space': 'cosine'}},
+        })
+        response.raise_for_status()
+        target = response.json()
+        if target['configuration_json']['hnsw']['space'] != 'cosine':
+            raise ValueError(f'{self.name} requires cosine distance')
+        return f"{self.base}/{UUID(target['id'])}"
+
+    def _request(self, method: str, operation: str, **kwargs) -> httpx.Response:
+        url = self._url
+        response = _HTTP.request(method, f'{url}/{operation}', timeout=self.timeout, **kwargs)
+        if response.status_code == 404:
+            # A same-name restore gets a new UUID. Refresh the original model-specific name once.
+            resolved = self._resolve()
+            with self._lock:
+                if self._url == url:
+                    self._url = resolved
+                url = self._url
+            response = _HTTP.request(method, f'{url}/{operation}', timeout=self.timeout, **kwargs)
+        response.raise_for_status()
+        return response
 
     def count(self) -> int:
-        response = _HTTP.get(f'{self.url}/count', params={'read_level': 'index_and_wal'}, timeout=self.timeout)
-        response.raise_for_status()
-        return response.json()
+        return self._request('GET', 'count', params={'read_level': 'index_and_wal'}).json()
 
     def query(self, *, query_embeddings, where, n_results, include) -> dict:
-        response = _HTTP.post(f'{self.url}/query', timeout=self.timeout, json={
+        return self._request('POST', 'query', json={
             'query_embeddings': query_embeddings, 'where': where, 'n_results': n_results, 'include': include,
-        })
-        response.raise_for_status()
-        return response.json()
+        }).json()
 
     def upsert(self, *, ids, embeddings, metadatas) -> None:
-        response = _HTTP.post(f'{self.url}/upsert', timeout=self.timeout, json={
+        self._request('POST', 'upsert', json={
             'ids': ids, 'embeddings': embeddings, 'metadatas': metadatas,
         })
-        response.raise_for_status()
 
 
 @lru_cache(maxsize=4)
@@ -52,19 +75,11 @@ def _collection(url: str, name: str, seconds: float) -> _Collection:
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError('CHROMA_HTTP_TIMEOUT_SECONDS must be finite and positive')
     timeout = httpx.Timeout(seconds, connect=min(3.0, seconds))
-    base = url.rstrip('/') + _COLLECTIONS
-    response = _HTTP.post(base, timeout=timeout, json={
-        'name': name, 'get_or_create': True, 'configuration': {'hnsw': {'space': 'cosine'}},
-    })
-    response.raise_for_status()
-    target = response.json()
-    if target['configuration_json']['hnsw']['space'] != 'cosine':
-        raise ValueError(f'{name} requires cosine distance')
-    return _Collection(f"{base}/{UUID(target['id'])}", timeout)
+    return _Collection(url.rstrip('/') + _COLLECTIONS, name, timeout)
 
 
 def collection_name(model: str | None = None) -> str:
-    model = model or cfg('embed.model', settings.embed_model)
+    model = model or current_model()
     fingerprint = hashlib.sha256(model.encode()).hexdigest()[:16]
     namespace = os.environ.get('KNOWLEDGE_CHROMA_PREFIX', 'alertflow-knowledge')
     return f'{namespace}-{settings.embed_dim}-{fingerprint}'

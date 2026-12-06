@@ -7,6 +7,7 @@ from sqlalchemy import text
 from app import chroma_store
 from app.config import settings
 from app.db import engine
+from app.embedding_model import current_model
 from app.ingestion.chunker import build_chunks
 from app.ingestion.convert import to_markdown
 from app.ingestion.embedder import embed_texts
@@ -27,8 +28,7 @@ def _prepared(conn, job_id, version_id, owner, token, *, lock=False):
     return bool(value)
 
 
-def _prepare(doc_id, version_id, chunks, vectors, job_id, owner, token):
-    index = chroma_store.collection_name() if vectors is not None else None
+def _prepare(doc_id, version_id, chunks, vectors, index, job_id, owner, token):
     child_count = sum(not chunk.is_parent for chunk in chunks)
     if vectors is not None and (len(vectors) != child_count or any(len(v) != settings.embed_dim for v in vectors)):
         raise ValueError('embedding response has unexpected count or dimension')
@@ -62,8 +62,12 @@ def run_knowledge_ingest(doc_id: int, file_path: str, file_name: str, title: str
         prepared = _prepared(conn, job_id, document_version_id, lease_owner, fencing_token)
     if not prepared:
         chunks = build_chunks(to_markdown(file_path), title or Path(file_name).stem)
-        vectors = embed_texts([c.content for c in chunks if not c.is_parent]) if chroma_store.embeddings_enabled() else None
-        _prepare(doc_id, document_version_id, chunks, vectors, job_id, lease_owner, fencing_token)
+        vectors = index = None
+        if chroma_store.embeddings_enabled():
+            model = current_model()
+            index = chroma_store.collection_name(model)
+            vectors = embed_texts([c.content for c in chunks if not c.is_parent], model=model)
+        _prepare(doc_id, document_version_id, chunks, vectors, index, job_id, lease_owner, fencing_token)
 
     after = 0
     while True:
