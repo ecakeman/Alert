@@ -23,6 +23,7 @@ data:
   AGENT_GRPC_ADDR: "0.0.0.0:9000"
   AGENT_HTTP_ADDR: "0.0.0.0:8000"
   ALERTFLOW_GRPC_TARGET: alertflow:9090
+  CHROMA_URL: http://chroma.example.internal:8000
   ALERTFLOW_K8S_MCP_ENDPOINT: http://alertflow:8080/internal/mcp/kubernetes
   ALERTFLOW_KNOWLEDGE_ENABLED: "false"
   KNOWLEDGE_A2A_URL: http://knowledge-agent:8000

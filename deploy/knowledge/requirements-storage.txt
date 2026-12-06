@@ -1,0 +1,2 @@
+PyMySQL[rsa]==1.1.2
+chromadb-client==1.5.9

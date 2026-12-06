@@ -1,0 +1,3 @@
+# An empty context line in a unified diff is a single space. Preserve it in checkouts.
+upstream.patch text eol=lf whitespace=-blank-at-eol
+upstream.sha256 text eol=lf

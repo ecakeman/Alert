@@ -1,0 +1,401 @@
+--- a/app/config.py
++++ b/app/config.py
+@@ -71,9 +71,9 @@
+ 
+     # ---- 服务 ----
+     internal_token: str = "dev-doc-qa-internal-token"
+-    database_url: str = "postgresql+psycopg://postgres:root123@db:5432/doc_qa"
++    database_url: str
+     # false 走原 RAG 的 doc_qa。AlertFlow 的 knowledge-agent 设为 true。
+-    knowledge_agent_mode: bool = False
++    knowledge_agent_mode: bool = True
+     # 单文件上传上限。超过后拒绝并删除本次临时文件。0 或负数在启动时拒绝。
+     knowledge_upload_max_bytes: int = Field(default=33_554_432, ge=1)
+     # 每次成功领取并开始处理计一次。达到后 Job 和未 READY 的版本改为 FAILED。
+--- a/app/main.py
++++ b/app/main.py
+@@ -13,6 +13,8 @@
+                     format="%(asctime)s %(levelname)s %(name)s %(message)s")
+ log = logging.getLogger(__name__)
+ _schema_ready = False
++if not settings.knowledge_agent_mode:
++    raise RuntimeError("this image serves the Knowledge Agent API")
+ 
+ 
+ @asynccontextmanager
+--- a/app/api/a2a.py
++++ b/app/api/a2a.py
+@@ -7,10 +7,9 @@
+ import uuid
+ 
+ from fastapi import APIRouter, Header, HTTPException, Request
+-from sqlalchemy import text
+ 
+ from app.application.retrieval import retrieve
+-from app.db import engine
++from app.a2a_receipts import claim as _claim, finish as _finish
+ 
+ router = APIRouter()
+ _LEASE_SECONDS = 45
+@@ -79,73 +78,6 @@
+     return request_seconds, max(_LEASE_SECONDS, request_seconds + 15)
+ 
+ 
+-def _claim(caller: str, invocation_id: str, digest: str, lease_seconds: int) -> tuple[str, int | None, str | None, dict | None]:
+-    """原子占位。返回 (RUN|COMPLETED|IN_PROGRESS|CONFLICT, fencing_token, lease_owner, cached)。"""
+-    owner = str(uuid.uuid4())
+-    params = {"caller": caller, "id": invocation_id, "hash": digest, "owner": owner, "lease": lease_seconds}
+-    with engine.begin() as conn:
+-        inserted = conn.execute(text("""
+-            INSERT INTO knowledge_invocation
+-                (caller_id, invocation_id, request_hash, status, lease_owner, lease_until, attempts, fencing_token)
+-            VALUES (:caller, :id, :hash, 'RUNNING', :owner, now() + make_interval(secs => :lease), 1, 1)
+-            ON CONFLICT (caller_id, invocation_id) DO NOTHING
+-            RETURNING fencing_token
+-        """), params).fetchone()
+-        if inserted:
+-            return "RUN", int(inserted[0]), owner, None
+-        row = conn.execute(text("""
+-            SELECT request_hash, status, result_json,
+-                   lease_until IS NOT NULL AND lease_until > now()
+-            FROM knowledge_invocation
+-            WHERE caller_id=:caller AND invocation_id=:id
+-        """), params).fetchone()
+-        if row is None:
+-            return "IN_PROGRESS", None, None, None
+-        if row[0] != digest:
+-            return "CONFLICT", None, None, None
+-        if row[1] == "COMPLETED" and row[2] is not None:
+-            cached = row[2] if isinstance(row[2], dict) else json.loads(row[2])
+-            return "COMPLETED", None, None, cached
+-        if row[1] == "RUNNING" and row[3]:
+-            return "IN_PROGRESS", None, None, None
+-        claimed = conn.execute(text("""
+-            UPDATE knowledge_invocation
+-            SET status='RUNNING', lease_owner=:owner,
+-                lease_until=now() + make_interval(secs => :lease),
+-                attempts=attempts + 1, fencing_token=fencing_token + 1,
+-                result_json=NULL, safe_message=NULL
+-            WHERE caller_id=:caller AND invocation_id=:id AND request_hash=:hash
+-              AND (
+-                status IN ('FAILED', 'TIMED_OUT', 'UNKNOWN')
+-                OR (status = 'RUNNING' AND (lease_until IS NULL OR lease_until <= now()))
+-                OR (status = 'COMPLETED' AND result_json IS NULL)
+-              )
+-            RETURNING fencing_token
+-        """), params).fetchone()
+-        if claimed:
+-            return "RUN", int(claimed[0]), owner, None
+-    return "IN_PROGRESS", None, None, None
+-
+-
+-def _finish(caller: str, invocation_id: str, token: int, owner: str, status: str,
+-            result: dict | None = None, message: str | None = None) -> bool:
+-    with engine.begin() as conn:
+-        row = conn.execute(text("""
+-            UPDATE knowledge_invocation
+-            SET status=:status,
+-                result_json=CASE WHEN :result IS NULL THEN NULL ELSE CAST(:result AS jsonb) END,
+-                safe_message=:msg, lease_until=NULL
+-            WHERE caller_id=:caller AND invocation_id=:id
+-              AND fencing_token=:token AND lease_owner=:owner
+-            RETURNING invocation_id
+-        """), {
+-            "status": status, "result": None if result is None else json.dumps(result, ensure_ascii=False),
+-            "msg": None if message is None else message[:300],
+-            "caller": caller, "id": invocation_id, "token": token, "owner": owner,
+-        }).fetchone()
+-    return row is not None
+-
+-
+ @router.get("/.well-known/agent-card.json")
+ def agent_card(request: Request) -> dict:
+     base = str(request.base_url).rstrip("/")
+@@ -186,6 +118,8 @@
+     space_ids, top_k, query, context = _retrieval_request(payload)
+     request_seconds, lease_seconds = _limits(request)
+     invocation_id = str(payload.get("invocationId") or uuid.uuid4())
++    if len(invocation_id) > 512:
++        raise HTTPException(status_code=400, detail="invocationId exceeds 512 characters")
+     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+     digest = hashlib.sha256(raw.encode()).hexdigest()
+     outcome, token, owner, cached = _claim(caller, invocation_id, digest, lease_seconds)
+--- a/app/api/management.py
++++ b/app/api/management.py
+@@ -37,6 +37,8 @@
+                  document_id: int | None = Form(None),
+                  authorization: str | None = Header(default=None)) -> dict:
+     _auth(authorization)
++    if len(space_id) > 255:
++        raise HTTPException(status_code=400, detail="space ID exceeds 255 characters")
+     suffix = _suffix(file.filename)
+     ROOT.mkdir(parents=True, exist_ok=True)
+     temporary = ROOT / f".upload-{uuid.uuid4().hex}.tmp"
+@@ -61,12 +63,12 @@
+         with engine.begin() as conn:
+             conn.execute(text("""
+                 INSERT INTO knowledge_space (id, name) VALUES (:id, :name)
+-                ON CONFLICT (id) DO NOTHING
++                ON DUPLICATE KEY UPDATE id=knowledge_space.id
+             """), {"id": space_id, "name": space_id})
+             if document_id is None:
+                 doc_id = conn.execute(text("""
+-                    INSERT INTO document (space_id, title) VALUES (:space, :title) RETURNING id
+-                """), {"space": space_id, "title": title or file.filename or "document"}).scalar_one()
++                    INSERT INTO document (space_id, title) VALUES (:space, :title)
++                """), {"space": space_id, "title": title or file.filename or "document"}).lastrowid
+                 version_no = 1
+             else:
+                 row = conn.execute(text("""
+@@ -90,12 +92,12 @@
+             moved = True
+             version_id = conn.execute(text("""
+                 INSERT INTO document_version (document_id, version, checksum, storage_path, status)
+-                VALUES (:doc, :version, :checksum, :path, 'PENDING') RETURNING id
+-            """), {"doc": doc_id, "version": version_no, "checksum": checksum, "path": storage}).scalar_one()
++                VALUES (:doc, :version, :checksum, :path, 'PENDING')
++            """), {"doc": doc_id, "version": version_no, "checksum": checksum, "path": storage}).lastrowid
+             job_id = conn.execute(text("""
+                 INSERT INTO ingestion_job (document_version_id, status)
+-                VALUES (:version, 'PENDING') RETURNING id
+-            """), {"version": version_id}).scalar_one()
++                VALUES (:version, 'PENDING')
++            """), {"version": version_id}).lastrowid
+         return {"document_id": doc_id, "version_id": version_id, "version": version_no, "job_id": job_id}
+     except Exception:
+         if moved and final is not None and final.exists():
+--- a/app/runtime/jobs.py
++++ b/app/runtime/jobs.py
+@@ -9,10 +9,11 @@
+ from pathlib import Path
+ 
+ from sqlalchemy import text
++from app.ingest_jobs import claim, discard_embeddings, fail_expired, publish
+ 
+ from app.config import settings
+ from app.db import engine
+-from app.ingestion.pipeline import LostLease, run_knowledge_ingest
++from app.knowledge_chunks import LostLease, run_knowledge_ingest
+ 
+ log = logging.getLogger(__name__)
+ _GRACE_SECONDS = 24 * 60 * 60
+@@ -31,12 +32,11 @@
+         with engine.begin() as conn:
+             row = conn.execute(text("""
+                 UPDATE ingestion_job
+-                SET lease_until = now() + interval '2 minutes'
++                SET lease_until = UTC_TIMESTAMP(6) + INTERVAL 2 MINUTE
+                 WHERE id=:id AND lease_owner=:owner AND fencing_token=:token
+-                  AND status='PROCESSING' AND lease_until > now()
+-                RETURNING id
+-            """), {"id": job_id, "owner": owner, "token": token}).fetchone()
+-        if row is None:
++                  AND status='PROCESSING' AND lease_until > UTC_TIMESTAMP(6)
++            """), {"id": job_id, "owner": owner, "token": token}).rowcount
++        if not row:
+             stop.set()
+             return
+ 
+@@ -60,23 +60,12 @@
+             UPDATE document_version SET status='FAILED'
+             WHERE id=:id AND status <> 'READY'
+         """), {"id": version_id})
++        discard_embeddings(conn, version_id)
+ 
+ 
+ def _fail_expired() -> None:
+-    """达到尝试上限且没有有效租约的任务改为 FAILED。"""
+     with engine.begin() as conn:
+-        rows = conn.execute(text("""
+-            UPDATE ingestion_job
+-            SET status='FAILED', lease_until=NULL,
+-                last_error=COALESCE(last_error, 'attempt limit reached')
+-            WHERE attempts >= :max
+-              AND (
+-                    status = 'PENDING'
+-                    OR (status = 'PROCESSING' AND (lease_until IS NULL OR lease_until < now()))
+-                  )
+-            RETURNING document_version_id
+-        """), {"max": settings.knowledge_ingest_max_attempts}).fetchall()
+-        _fail_versions(conn, [int(row[0]) for row in rows])
++        _fail_versions(conn, fail_expired(conn, settings.knowledge_ingest_max_attempts))
+ 
+ 
+ def _requeue(job_id: int, owner: str, token: int, message: str) -> None:
+@@ -84,9 +73,9 @@
+         conn.execute(text("""
+             UPDATE ingestion_job
+             SET status='PENDING', last_error=:error, lease_until=NULL,
+-                next_retry_at=now() + interval '30 seconds'
++                next_retry_at=UTC_TIMESTAMP(6) + INTERVAL 30 SECOND
+             WHERE id=:id AND lease_owner=:owner AND fencing_token=:token
+-              AND status='PROCESSING' AND lease_until > now()
++              AND status='PROCESSING' AND lease_until > UTC_TIMESTAMP(6)
+         """), {"id": job_id, "owner": owner, "token": token, "error": message})
+ 
+ 
+@@ -96,10 +85,9 @@
+             UPDATE ingestion_job
+             SET status='FAILED', last_error=:error, lease_until=NULL
+             WHERE id=:id AND lease_owner=:owner AND fencing_token=:token
+-              AND status='PROCESSING' AND lease_until > now()
+-            RETURNING id
+-        """), {"id": job_id, "owner": owner, "token": token, "error": message}).fetchone()
+-        if updated is not None:
++              AND status='PROCESSING' AND lease_until > UTC_TIMESTAMP(6)
++        """), {"id": job_id, "owner": owner, "token": token, "error": message}).rowcount
++        if updated:
+             _fail_versions(conn, [version_id])
+ 
+ 
+@@ -107,24 +95,7 @@
+     _fail_expired()
+     owner = str(uuid.uuid4())
+     with engine.begin() as conn:
+-        row = conn.execute(text("""
+-            UPDATE ingestion_job
+-            SET status='PROCESSING', attempts=attempts+1, lease_owner=:owner,
+-                fencing_token=fencing_token+1, lease_until=now() + interval '2 minutes'
+-            WHERE id = (
+-                SELECT id FROM ingestion_job
+-                WHERE attempts < :max
+-                  AND (
+-                    status = 'PENDING'
+-                    OR (status = 'PROCESSING' AND (lease_until IS NULL OR lease_until < now()))
+-                  )
+-                  AND (next_retry_at IS NULL OR next_retry_at <= now())
+-                ORDER BY id
+-                FOR UPDATE SKIP LOCKED
+-                LIMIT 1
+-            )
+-            RETURNING id, document_version_id, fencing_token, attempts
+-        """), {"owner": owner, "max": settings.knowledge_ingest_max_attempts}).fetchone()
++        row = claim(conn, owner, settings.knowledge_ingest_max_attempts)
+     if row is None:
+         return False
+     job_id, version_id, token, attempts = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+@@ -150,18 +121,8 @@
+         if stop.is_set():
+             return True
+         with engine.begin() as conn:
+-            updated = conn.execute(text("""
+-                UPDATE ingestion_job
+-                SET status='READY', lease_until=NULL
+-                WHERE id=:id AND lease_owner=:owner AND fencing_token=:token
+-                  AND status='PROCESSING' AND lease_until > now()
+-                RETURNING id
+-            """), {"id": job_id, "owner": owner, "token": token}).fetchone()
+-            if updated is None:
++            if not publish(conn, job_id, version_id, int(version[1]), owner, token):
+                 return True
+-            conn.execute(text("UPDATE document_version SET status='READY' WHERE id=:id"), {"id": version_id})
+-            conn.execute(text("UPDATE document SET current_version_id=:version WHERE id=:doc"),
+-                         {"version": version_id, "doc": int(version[1])})
+         committed = True
+     except LostLease:
+         return True
+--- a/app/runtime_config.py
++++ b/app/runtime_config.py
+@@ -24,7 +24,7 @@
+     global _CACHE, _LOADED_AT
+     try:
+         with engine.connect() as conn:
+-            rows = conn.execute(text("SELECT key, value FROM system_config")).fetchall()
++            rows = conn.execute(text("SELECT `key`, `value` FROM system_config")).fetchall()
+         _CACHE = {str(r[0]): str(r[1]) for r in rows}
+     except Exception:  # noqa: BLE001  表未建/瞬时故障:降级为空覆盖
+         _CACHE = {}
+--- a/app/retrieval/bm25.py
++++ b/app/retrieval/bm25.py
+@@ -9,9 +9,11 @@
+ from sqlalchemy import text
+ 
+ from app.db import engine
+-from app.retrieval.store import Hit
++from app.retrieval.store import Hit, visible_children
+ 
+ _LOCK = threading.Lock()
++_REBUILD_LOCK = threading.Lock()
++_EPOCH = -1
+ 
+ 
+ @dataclass
+@@ -52,13 +54,21 @@
+     _BM25 = BM25Okapi([_tokenize(item.content) for item in corpus]) if corpus else None
+ 
+ 
++def _published_epoch() -> int:
++    with engine.connect() as conn:
++        return int(conn.execute(text('SELECT epoch FROM knowledge_index_state WHERE id=1')).scalar_one())
++
++
+ def rebuild() -> int:
+-    """Knowledge 模式：只装载当前 READY 版本。返回子块数。"""
+-    with engine.connect() as conn:
+-        rows = conn.execute(text(_CURRENT_SQL)).fetchall()
+-    corpus = [_Entry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]) for r in rows]
+-    with _LOCK:
+-        _replace(corpus)
++    global _EPOCH
++    with _REBUILD_LOCK:
++        epoch = _published_epoch()
++        with engine.connect() as conn:
++            rows = conn.execute(text(_CURRENT_SQL)).fetchall()
++        corpus = [_Entry(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]) for r in rows]
++        with _LOCK:
++            _replace(corpus)
++            _EPOCH = epoch
+     return len(corpus)
+ 
+ 
+@@ -104,15 +114,20 @@
+         return []
+     allowed = set(knowledge_space_ids) if knowledge_space_ids is not None else None
+     k = top_k or settings.top_k_per_leg
++    if knowledge_space_ids is not None and _EPOCH != _published_epoch():
++        rebuild()
+     with _LOCK:
+         if not _BM25 or not _CORPUS:
+             return []
+-        pairs = list(zip(list(_CORPUS), _BM25.get_scores(_tokenize(query))))
++        tokens = _tokenize(query)
++        terms = set(tokens)
++        # A query term present in exactly half the corpus has zero IDF. Preserve these matches.
++        pairs = [(entry, score) for entry, score, frequencies in
++                 zip(_CORPUS, _BM25.get_scores(tokens), _BM25.doc_freqs, strict=True)
++                 if score != 0 or not terms.isdisjoint(frequencies)]
+     scored = sorted(pairs, key=lambda p: p[1], reverse=True)
+     out: list[Hit] = []
+     for entry, score in scored:
+-        if score == 0:
+-            continue
+         if doc_ids and entry.doc_id not in doc_ids:
+             continue
+         if allowed is not None and entry.knowledge_space_id not in allowed:
+@@ -122,4 +137,7 @@
+                        entry.document_version_id, entry.title, entry.knowledge_space_id))
+         if len(out) >= k:
+             break
++    if knowledge_space_ids is not None and out:
++        eligible = visible_children([hit.chunk_id for hit in out], knowledge_space_ids, doc_ids)
++        out = [hit for hit in out if hit.chunk_id in eligible]
+     return out
+--- a/app/retrieval/service.py
++++ b/app/retrieval/service.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ from app.config import settings
++from app.chroma_store import embeddings_enabled
+ from app.ingestion.embedder import embed_texts
+ from app.retrieval import bm25, fusion
+ from app.retrieval.store import Hit, fetch_parents, vector_search
+@@ -15,7 +16,7 @@
+         return []
+     queries = fusion.multi_query_expand(query, llm=_query_llm())
+     vec_leg: list[Hit] = []
+-    if embed_fn is None and not settings.effective_embed_api_key:
++    if embed_fn is None and not embeddings_enabled():
+         try:
+             from app.observe.llm_log import write_llm_call
+             write_llm_call(node="embed", model=settings.embed_model, latency_ms=0,

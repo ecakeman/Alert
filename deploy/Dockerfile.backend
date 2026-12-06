@@ -6,9 +6,12 @@ ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
 COPY go.mod go.sum ./
 RUN go mod download
-COPY . .
+COPY backend/ backend/
+COPY gen/ gen/
 # CGO 关闭后产物为静态二进制，不依赖运行镜像的 libc。
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/alertflow ./backend/cmd/alertflow
+ARG GO_BUILD_PARALLEL=2
+RUN --mount=type=cache,id=alertflow-go-build,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux GOMAXPROCS="$GO_BUILD_PARALLEL" go build -p "$GO_BUILD_PARALLEL" -trimpath -ldflags="-s -w" -o /out/alertflow ./backend/cmd/alertflow
 
 FROM debian:bookworm-slim
 # curl 供 HEALTHCHECK 使用；运行时使用非 root 用户（uid 10001）。

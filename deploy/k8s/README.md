@@ -10,7 +10,7 @@
 
 ## 准备配置
 
-这些清单不部署中间件。准备集群可访问的 PostgreSQL、Kafka 和 Redis，把地址填入自己的 Secret。业务数据库使用 `alertflow`；Go 启动时运行迁移，需要创建 `system`、`cognitive` 等对象，库中须能使用 `vector` 和 `pgcrypto` 扩展。预先创建 Kafka topic `alertflow.agent-task-ready.v1`。Redis 用作短期查询缓存；若不用，可将 Secret 中对应值设为空。
+准备集群可访问的 MySQL 8.4、Chroma 1.5.9、Kafka 和 Redis。创建 `alertflow_system` 与 `alertflow_cognitive` 两个数据库，将 Go DSN 和 Python URL 分别写入示例 Secret 中的 `GO_DATABASE_DSN` 和 `AGENT_DATABASE_URL`，在 Agent ConfigMap 中配置 `CHROMA_URL`。Go 启动时用 Goose 初始化两库的项目表，Python 账号只需操作认知库，包含创建检查点表和索引。示例通过系统信任的 CA 校验 MySQL 的 TLS 证书。使用内部 CA 时，将证书挂入容器并配置相应的信任路径。Chroma 要有持久卷且只对受信任的应用开放。预建 Kafka topic `alertflow.agent-task-ready.v1`。Redis 用作短期查询缓存。[存储部署说明](../../docs/engineering/mysql-chroma.md)
 
 从源码构建并推送能被集群拉取的镜像。以下在仓库根目录执行，将 `REGISTRY` 和 `TAG` 换成自己的值，再对应修改 [40-deployments.yaml](40-deployments.yaml) 的三个 `image` 字段：
 

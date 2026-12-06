@@ -38,7 +38,7 @@ FAULT_URL="http://127.0.0.1:${FAULT_PORT}"
 API_URL="http://127.0.0.1:$(env_value API_PORT 18080)"
 FRONTEND_URL="http://127.0.0.1:$(env_value FRONTEND_PORT 13000)"
 
-# Knowledge/FD 校验仅在显式启用 Knowledge 时执行：
+# Knowledge 手册校验仅在显式启用时执行。默认演练也检查故障文档与归档回执。
 # COMPOSE_PROFILES 含 knowledge，或 ALERTFLOW_KNOWLEDGE_ENABLED=true。
 PROFILES_IN="${COMPOSE_PROFILES:-}"
 KNOWLEDGE_FLAG="$(env_value ALERTFLOW_KNOWLEDGE_ENABLED false)"
@@ -165,7 +165,10 @@ done
 # ---------- 暂停演练前已启用的监控目标，避免旧目标占满探测 worker ----------
 # 只暂停脚本开始前已经启用的目标；本次新建的目标不在这份名单里。
 # 进程正常退出或失败退出时按原 target_id 恢复；SIGKILL 不会执行恢复。
-PRIOR_TARGETS="$(docker compose exec -T postgres psql -U alertflow -d alertflow -At -c "SELECT target_id FROM system.service_monitor_targets WHERE enabled")"
+mysql_query() {
+  docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --user="$MYSQL_USER" --database=alertflow_system --batch --skip-column-names --execute="$1"' mysql "$1"
+}
+PRIOR_TARGETS="$(mysql_query 'SELECT target_id FROM service_monitor_targets WHERE enabled')"
 prior_target_list() {
   local id list=""
   while IFS= read -r id; do
@@ -183,7 +186,7 @@ restore_prior_targets() {
   local list
   list="$(prior_target_list)"
   [[ -z "$list" ]] && return 0
-  docker compose exec -T postgres psql -U alertflow -d alertflow -c "UPDATE system.service_monitor_targets SET enabled=true WHERE target_id IN (${list})" >/dev/null
+  mysql_query "UPDATE service_monitor_targets SET enabled=true WHERE target_id IN (${list})" >/dev/null
 }
 cleanup() {
   restore_prior_targets || true
@@ -191,7 +194,7 @@ cleanup() {
 trap cleanup EXIT
 PRIOR_LIST="$(prior_target_list)"
 if [[ -n "$PRIOR_LIST" ]]; then
-  docker compose exec -T postgres psql -U alertflow -d alertflow -c "UPDATE system.service_monitor_targets SET enabled=false WHERE target_id IN (${PRIOR_LIST})"
+  mysql_query "UPDATE service_monitor_targets SET enabled=false WHERE target_id IN (${PRIOR_LIST})"
 fi
 
 # ---------- 1. 创建服务与真实 HTTP 目标（间隔 1000ms / 超时 500ms / 失败阈值 3 / 恢复阈值 2） ----------
@@ -393,7 +396,7 @@ async def main():
     try:
         hits = await search_faults(conn, "${SID}", "pool exhausted")
     finally:
-        await conn.close()
+        await conn.ensure_closed()
     assert hits, "fd was not retrieved"
     from alertflow_agent.fd import stable_fd_id
     fd_id = stable_fd_id("${EP}")
@@ -402,14 +405,14 @@ async def main():
 
 asyncio.run(main())
 PY
-RECEIPTS=$(docker compose exec -T postgres psql -U alertflow -d alertflow -tAc "SELECT count(*) FROM system.episode_fault_document_refs r JOIN cognitive.fault_documents f USING(episode_id,fd_id) WHERE r.episode_id='${EP}'::uuid AND f.index_status='READY'")
+RECEIPTS=$(mysql_query "SELECT count(*) FROM episode_fault_document_refs r JOIN alertflow_cognitive.fault_documents f USING(episode_id,fd_id) WHERE r.episode_id='${EP}' AND f.index_status='READY' AND f.published_revision=r.index_revision")
 [[ "$RECEIPTS" == "1" ]] || fail "未找到本次故障唯一的 READY 归档回执"
 
 # ---------- 8. 恢复演练前暂停的目标，并断言恢复成功 ----------
 restore_prior_targets
 if [[ -n "$PRIOR_LIST" ]]; then
   EXPECTED_COUNT=$(( $(printf '%s' "$PRIOR_LIST" | tr -cd ',' | wc -c) + 1 ))
-  RESTORED_COUNT="$(docker compose exec -T postgres psql -U alertflow -d alertflow -tAc "SELECT count(*) FROM system.service_monitor_targets WHERE enabled AND target_id IN (${PRIOR_LIST})")"
+  RESTORED_COUNT="$(mysql_query "SELECT count(*) FROM service_monitor_targets WHERE enabled AND target_id IN (${PRIOR_LIST})")"
   RESTORED_COUNT="${RESTORED_COUNT//[[:space:]]/}"
   [[ "$RESTORED_COUNT" == "$EXPECTED_COUNT" ]] \
     || fail "演练前已启用目标未全部恢复：期望 ${EXPECTED_COUNT}，实际 ${RESTORED_COUNT}"

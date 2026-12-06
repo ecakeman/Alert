@@ -1,20 +1,26 @@
-FROM python:3.12-slim-bookworm
+FROM alpine:3.20 AS source
+WORKDIR /source
+RUN apk add --no-cache patch
+COPY --from=upstream /app app
+COPY upstream.patch upstream.sha256 ./
+RUN sha256sum -c upstream.sha256 && patch -p1 -i upstream.patch
+COPY app/ app/
+
+FROM python:3.12-slim-bookworm AS runtime
 WORKDIR /app
-COPY --from=upstream /requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --default-timeout=180 --retries 8 -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r /app/requirements.txt
-COPY --from=upstream /app /app/app
-
-# psycopg sends the result as an untyped parameter. Casting also handles SQL NULL;
-# PostgreSQL cannot infer its type from the upstream CASE's first IS NULL operand.
-RUN set -eu; \
-    source=app/api/a2a.py; \
-    old='result_json=CASE WHEN :result IS NULL THEN NULL ELSE CAST(:result AS jsonb) END,'; \
-    new='result_json=CAST(:result AS jsonb),'; \
-    test "$(grep -Fc "$old" "$source")" = 1; \
-    sed -i "s/$old/$new/" "$source"; \
-    grep -Fq "$new" "$source"
-
+COPY --from=upstream /requirements.txt upstream-requirements.txt
+COPY requirements-storage.txt .
+RUN sed -E '/^(psycopg\[binary\]|langgraph-checkpoint-postgres)[><=]/d' upstream-requirements.txt > requirements.txt && \
+    pip install --no-cache-dir --default-timeout=180 --retries 8 -r requirements.txt -r requirements-storage.txt
+COPY --from=source /source/app app
+COPY tools/ tools/
 ENV PYTHONPATH=/app \
+    KNOWLEDGE_AGENT_MODE=true \
     KNOWLEDGE_HTTP_ADDR=0.0.0.0:8000
 EXPOSE 8000
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+
+FROM runtime AS migrate
+RUN pip install --no-cache-dir 'psycopg[binary]==3.2.13'
+
+FROM runtime AS service
