@@ -30,7 +30,8 @@ func createServiceForAPI(t *testing.T, h http.Handler) system.ServiceView {
 }
 
 func TestReadyz(t *testing.T) {
-	h := testAPI(t).Handler()
+	server := testAPI(t)
+	h := server.Handler()
 	rec := do(t, h, http.MethodGet, "/readyz", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("readyz %d %s", rec.Code, rec.Body.String())
@@ -38,6 +39,16 @@ func TestReadyz(t *testing.T) {
 	var body map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["status"] != "ok" {
 		t.Fatalf("readyz body = %s %v", rec.Body.String(), err)
+	}
+	if err := server.Store.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec = do(t, h, http.MethodGet, "/readyz", "")
+	if rec.Code != http.StatusServiceUnavailable || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body["database"] != "down" {
+		t.Fatalf("readyz with unavailable database: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(t, h, http.MethodGet, "/healthz", ""); rec.Code != http.StatusOK {
+		t.Fatalf("healthz with unavailable database: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

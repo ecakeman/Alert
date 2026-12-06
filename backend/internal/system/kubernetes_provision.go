@@ -17,31 +17,9 @@ func (s *Store) SyncKubernetesTargets(ctx context.Context, file *KubernetesTarge
 	}
 	now := s.now()
 	return s.withTx(ctx, func(tx *sql.Tx) error {
-		// Two backend processes may start together, including on an empty database.
-		var lockID int
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM alertflow_system.manifest_lock WHERE id=1 FOR UPDATE`).Scan(&lockID); err != nil {
-			return err
-		}
 		activeIDs := []string{}
-		affected := make(map[uuid.UUID]bool)
-		// Include services removed from the file and serialize retirement with their app/diagnosis callbacks.
-		rows, err := tx.QueryContext(ctx, `SELECT s.service_id FROM alertflow_system.services s
-			WHERE s.deleted_at IS NULL AND EXISTS (
-			    SELECT 1 FROM alertflow_system.service_monitor_targets t WHERE t.service_id=s.service_id AND t.file_managed AND t.deleted_at IS NULL)
-			ORDER BY s.service_id FOR UPDATE OF s`)
+		affected, err := lockFileManagedServices(ctx, tx)
 		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var id uuid.UUID
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			affected[id] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
 			return err
 		}
 		for _, svc := range file.services {
@@ -73,6 +51,54 @@ func (s *Store) SyncKubernetesTargets(ctx context.Context, file *KubernetesTarge
 		}
 		return nil
 	})
+}
+
+// Serialize competing manifests even on an empty database. Discover owners
+// with a consistent read, then take primary-key locks in service_id order.
+// Only another manifest can add file-managed targets while the API can retire them.
+func lockFileManagedServices(ctx context.Context, tx *sql.Tx) (map[uuid.UUID]bool, error) {
+	var lockID int
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM alertflow_system.manifest_lock WHERE id=1 FOR UPDATE`).Scan(&lockID); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT s.service_id FROM alertflow_system.services s
+		WHERE s.deleted_at IS NULL AND EXISTS (
+		    SELECT 1 FROM alertflow_system.service_monitor_targets t
+		    WHERE t.service_id=s.service_id AND t.file_managed AND t.deleted_at IS NULL)
+		ORDER BY s.service_id`)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	affected := make(map[uuid.UUID]bool, len(candidates))
+	for _, id := range candidates {
+		var owner uuid.UUID
+		err := tx.QueryRowContext(ctx, `SELECT service_id FROM alertflow_system.services
+			WHERE service_id=? AND deleted_at IS NULL AND EXISTS (
+			    SELECT 1 FROM alertflow_system.service_monitor_targets
+			    WHERE service_id=? AND file_managed AND deleted_at IS NULL)
+			FOR UPDATE`, id, id).Scan(&owner)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		affected[owner] = true
+	}
+	return affected, nil
 }
 
 func ensureFileService(ctx context.Context, tx *sql.Tx, svc CreateServiceInput, now time.Time) (uuid.UUID, error) {

@@ -298,30 +298,34 @@ func (s *Store) SoftDeleteTarget(ctx context.Context, targetID uuid.UUID) (uuid.
 	return serviceID, err
 }
 
+// Lock the owner first, in the same order as sampling and manifest updates.
+// The target lookup is a consistent read in its own query block.
+func lockTargetOwner(ctx context.Context, tx *sql.Tx, targetID uuid.UUID) (uuid.UUID, error) {
+	var serviceID uuid.UUID
+	err := tx.QueryRowContext(ctx, `SELECT service_id FROM alertflow_system.services
+		WHERE service_id=(SELECT service_id FROM alertflow_system.service_monitor_targets
+		                  WHERE target_id=? AND deleted_at IS NULL)
+		  AND deleted_at IS NULL FOR UPDATE`, targetID).Scan(&serviceID)
+	if err == sql.ErrNoRows {
+		return uuid.Nil, errCode("TARGET_NOT_FOUND", "target not found", 404)
+	}
+	return serviceID, err
+}
+
 // lockTarget 锁定未删除目标并校验所属服务未软删除。
 func lockTarget(ctx context.Context, tx *sql.Tx, targetID uuid.UUID) (Target, uuid.UUID, error) {
-	var t Target
-	var serviceID uuid.UUID
-	// Match the lock order of sampling, manifest synchronization and task completion.
-	err := tx.QueryRowContext(ctx, `SELECT s.service_id FROM alertflow_system.services s
-		JOIN alertflow_system.service_monitor_targets t ON t.service_id=s.service_id
-		WHERE t.target_id=? AND t.deleted_at IS NULL AND s.deleted_at IS NULL
-		FOR UPDATE OF s`, targetID).Scan(&serviceID)
-	if err == sql.ErrNoRows {
-		return Target{}, uuid.Nil, errCode("TARGET_NOT_FOUND", "target not found", 404)
-	}
+	serviceID, err := lockTargetOwner(ctx, tx, targetID)
 	if err != nil {
 		return Target{}, uuid.Nil, err
 	}
+	var t Target
+	// Recheck membership and soft deletion after acquiring the service lock.
 	err = tx.QueryRowContext(ctx, `
-		SELECT t.service_id, t.target_key, t.target_name, t.target_type, t.address, t.config,
-		       t.interval_ms, t.timeout_ms, t.failure_threshold, t.recovery_threshold,
-		       t.is_required, t.enabled
-		FROM alertflow_system.service_monitor_targets t
-		JOIN alertflow_system.services s ON s.service_id=t.service_id
-		WHERE t.target_id=? AND t.deleted_at IS NULL AND s.deleted_at IS NULL
-		FOR UPDATE OF t`, targetID).Scan(
-		&serviceID, &t.TargetKey, &t.TargetName, &t.TargetType, &t.Address, &t.Config,
+		SELECT target_key, target_name, target_type, address, config,
+		       interval_ms, timeout_ms, failure_threshold, recovery_threshold, is_required, enabled
+		FROM alertflow_system.service_monitor_targets
+		WHERE target_id=? AND service_id=? AND deleted_at IS NULL FOR UPDATE`, targetID, serviceID).Scan(
+		&t.TargetKey, &t.TargetName, &t.TargetType, &t.Address, &t.Config,
 		&t.IntervalMS, &t.TimeoutMS, &t.FailureThreshold, &t.RecoveryThreshold, &t.Required, &t.Enabled)
 	if err == sql.ErrNoRows {
 		return Target{}, uuid.Nil, errCode("TARGET_NOT_FOUND", "target not found", 404)
