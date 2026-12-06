@@ -27,6 +27,61 @@ TABLES = {
     'llm_call': 'id ts session_id message_id node model prompt_id prompt_pack input_tokens output_tokens latency_ms status error_snippet',
 }
 
+AUTO_ID_TABLES = ('document', 'document_version', 'doc_chunk', 'ingestion_job', 'llm_call')
+MAX_BIGINT = 2**63 - 1
+
+
+def source_identities(pg):
+    """Read each owned sequence without advancing it. Source writers must be stopped."""
+    from psycopg import sql
+
+    plan = {}
+    for table in AUTO_ID_TABLES:
+        seq = pg.execute('''SELECT n.nspname, c.relname, s.seqincrement, s.seqmin, s.seqmax, s.seqcycle,
+                s.seqtypid='bigint'::regtype AND a.atttypid='bigint'::regtype AS bigint_id,
+                EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid=a.attrelid AND i.indisprimary AND i.indisvalid
+                        AND i.indnkeyatts=1 AND i.indkey[0]=a.attnum) AS id_primary_key,
+                a.attidentity IN ('a','d') OR pg_get_expr(d.adbin,d.adrelid) =
+                    format('nextval(%%L::regclass)', c.oid::regclass::text) AS default_matches
+            FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+            JOIN pg_attribute a ON a.attrelid=%s::regclass AND a.attname='id' AND NOT a.attisdropped
+            LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+            WHERE c.oid=pg_get_serial_sequence(%s,'id')::regclass''', (f'public.{table}', f'public.{table}')).fetchone()
+        if (seq is None or not seq['id_primary_key'] or not seq['bigint_id'] or not seq['default_matches'] or seq['seqincrement'] != 1
+                or seq['seqmin'] != 1 or seq['seqmax'] != MAX_BIGINT or seq['seqcycle']):
+            raise ValueError(f'unsupported identity for public.{table}.id (requires a non-cycling BIGINT sequence on the primary key)')
+        sequence = sql.Identifier(seq['nspname'], seq['relname'])
+        state = pg.execute(sql.SQL('SELECT last_value, is_called FROM {}').format(sequence)).fetchone()
+        bounds = pg.execute(sql.SQL('SELECT MIN(id) AS lo, MAX(id) AS hi FROM {}')
+                            .format(sql.Identifier('public', table))).fetchone()
+        if bounds['lo'] is not None and bounds['lo'] < 1:
+            raise ValueError(f'unsupported nonpositive source ID in public.{table}')
+        # For CACHE > 1, last_value also covers numbers allocated to the quiesced sessions.
+        pg_next = state['last_value'] + int(state['is_called'])
+        target_next = max(pg_next, (bounds['hi'] or 0) + 1)
+        if not 1 <= target_next <= MAX_BIGINT:
+            raise ValueError(f'exhausted BIGINT identity in public.{table}')
+        plan[table] = {'pg_next': pg_next, 'max_id': bounds['hi'], 'mysql_next': target_next}
+    return plan
+
+
+def prepare_target(conn, identities):
+    for table in (*TABLES, 'system_config', 'knowledge_embedding_outbox'):
+        if conn.execute(text(f'SELECT 1 FROM `{table}` LIMIT 1')).first():
+            raise ValueError(f'destination {table} is not empty')
+    increments = conn.execute(text('''SELECT @@session.auto_increment_increment, @@session.auto_increment_offset,
+                                             @@global.auto_increment_increment, @@global.auto_increment_offset''')).one()
+    if tuple(increments) != (1, 1, 1, 1):
+        raise ValueError('MySQL AUTO_INCREMENT increment and offset must both be 1')
+    for table in AUTO_ID_TABLES:
+        column = conn.execute(text('''SELECT column_type, extra, column_key FROM information_schema.columns
+            WHERE table_schema=DATABASE() AND table_name=:table AND column_name='id' '''), {'table': table}).one_or_none()
+        if column is None or tuple(column) != ('bigint', 'auto_increment', 'PRI'):
+            raise ValueError(f'destination {table}.id requires a signed BIGINT AUTO_INCREMENT primary key')
+    # MySQL ALTER TABLE commits implicitly. Finish all DDL on empty tables before the business transaction.
+    for table in AUTO_ID_TABLES:
+        conn.execute(text(f'ALTER TABLE `{table}` AUTO_INCREMENT=:next'), {'next': identities[table]['mysql_next']})
+
 
 def copy_table(pg, target, table, columns, index):
     fields = columns.split()
@@ -125,14 +180,15 @@ def migrate(apply: bool, files_root=None):
             if override and override['value']:
                 model = override['value']
         counts = inspect_snapshot(pg, tables, files_root)
+        identities = source_identities(pg)
+        counts['identities'] = identities
         if not apply:
             return counts
         init_knowledge_db()
         index = chroma_store.collection_name(model=model)
         with engine.begin() as conn:
-            for table in (*TABLES, 'system_config', 'knowledge_embedding_outbox'):
-                if conn.execute(text(f'SELECT 1 FROM `{table}` LIMIT 1')).first():
-                    raise ValueError(f'destination {table} is not empty')
+            prepare_target(conn, identities)
+        with engine.begin() as conn:
             if counts['child_vectors'] and chroma_store.collection(index).count():
                 raise ValueError('destination Chroma collection is not empty; select a fresh KNOWLEDGE_CHROMA_PREFIX')
             for table, columns in tables.items():
