@@ -114,7 +114,13 @@ async def index_job(conn, task_id: str, generation: int, job: FaultIndexJob, vec
     if dimension != vectors.dimension:
         vectors = FaultVectors(vectors.url, dimension=dimension)
     # A restored Chroma volume may predate the INDEXED ack. Replay the immutable vector before publishing.
-    await vectors.upsert(job.index_revision, job.service_id, embed(job.search_text, dimension))
+    try:
+        await vectors.upsert(job.index_revision, job.service_id, embed(job.search_text, dimension))
+    except Exception as exc:
+        LOGGER.warning('Chroma upsert failed (%s). MySQL index job task=%s generation=%d revision=%s status=%s. '
+                       'Archive registration will wait for a confirmed upsert',
+                       type(exc).__name__, task_id, generation, job.index_revision, job.status)
+        raise
     if job.status == 'INDEXED':
         return job
     async with conn.cursor() as cur:
@@ -125,6 +131,8 @@ async def index_job(conn, task_id: str, generation: int, job: FaultIndexJob, vec
     saved = await existing_job(conn, task_id, generation)
     if saved is None or saved.index_revision != job.index_revision or saved.status != 'INDEXED':
         raise RuntimeError('fault indexing acknowledgement no longer matches the job')
+    LOGGER.info('Chroma upsert confirmed. MySQL index job task=%s generation=%d revision=%s advanced to INDEXED',
+                task_id, generation, saved.index_revision)
     return saved
 
 
@@ -174,17 +182,22 @@ async def search_faults(conn, service_id: str, query: str, top_k: int = 5, *, ve
     vectors = vectors or FaultVectors()
     vector = embed(query, vectors.dimension)
     terms = ' '.join('+' + token for token in dict.fromkeys(lexical_text(query).split()))
-    legs = []
-    vectors_available = True
-    for same in (True, False):
-        legs.append(await _lexical(conn, service_id, same, terms))
-        if vectors_available:
-            try:
-                legs.append(await _vector_leg(conn, vectors, service_id, same, vector))
-            except VectorSearchUnavailable as exc:
-                LOGGER.warning('Chroma search unavailable (%s), continuing with MySQL keywords', exc)
-                vectors_available = False
-    scores = rrf(legs)
+    lexical_legs = [await _lexical(conn, service_id, same, terms) for same in (True, False)]
+    try:
+        vector_legs = [await _vector_leg(conn, vectors, service_id, same, vector) for same in (True, False)]
+    except VectorSearchUnavailable as exc:
+        vectors.report_search(str(exc), has_candidates=False)
+        vector_legs = []
+    else:
+        reason = None
+        if not any(vector_legs):
+            async with conn.cursor() as cur:
+                await cur.execute(f'''SELECT 1 {_PUBLISHED} AND r.embedding_model=%s LIMIT 1''',
+                                  (f'deterministic-v1:{vectors.dimension}',))
+                if await cur.fetchone():
+                    reason = 'no published vector candidates despite READY MySQL revisions for this model. Check or rebuild the collection'
+        vectors.report_search(reason, has_candidates=any(vector_legs))
+    scores = rrf([*lexical_legs, *vector_legs])
     if not scores or top_k <= 0:
         return []
     ids = list(scores)

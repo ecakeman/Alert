@@ -247,6 +247,7 @@ class AgentRuntime:
         if start_recovery:
             self.recovery_task = asyncio.create_task(self._recover_loop())
         self.initialized = True
+        LOGGER.info('MySQL task and checkpoint stores initialized. Chroma connectivity is checked on each fault search or archive')
 
     async def _open_checkpointer(self):
         self.checkpoint_pool = await asyncmy.create_pool(minsize=1, maxsize=max(4, self.max_concurrent),
@@ -271,7 +272,7 @@ class AgentRuntime:
         if not self.workers_started:
             return False, "workers not started"
         try:
-            async with self.pool.acquire() as conn:
+            async with asyncio.timeout(2), self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
                     await cur.execute("SELECT 1")
                     await cur.fetchone()
@@ -533,4 +534,6 @@ async def serve():
 
 
 def main():
+    logging.basicConfig(level=logging.WARNING)
+    logging.getLogger('alertflow_agent').setLevel(logging.INFO)
     asyncio.run(serve())

@@ -17,6 +17,10 @@ def segment(text: str) -> str:
 
 
 def embed(text: str, dim: int | None = None) -> list[float]:
+    """deterministic-v1 uses signed hash buckets over tokens. Similarity reflects token overlap and collisions.
+
+    This representation uses no learned weights or semantic embedding service.
+    """
     size = dim or embedding_dim()
     vec = [0.0] * size
     tokens = segment(text).lower().split()

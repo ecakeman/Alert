@@ -2,17 +2,21 @@
 
 import argparse
 import asyncio
+import logging
+import uuid
 from collections import defaultdict
 
 from alertflow_agent.db import connect
 from alertflow_agent.fault_vectors import FaultVectors, model_dimension
 from alertflow_agent.textutil import embed
 
+LOGGER = logging.getLogger(__name__)
 
-async def rebuild(conn, batch_size: int = 128) -> int:
+
+async def rebuild(conn, batch_size: int = 128, *, after_fd: str = '') -> int:
     if not 1 <= batch_size <= 1024:
         raise ValueError('batch size must be between 1 and 1024')
-    last_fd = ''
+    last_fd = str(uuid.UUID(after_fd)) if after_fd else ''
     count = 0
     collections = {}
     while True:
@@ -36,12 +40,13 @@ async def rebuild(conn, batch_size: int = 128) -> int:
             await collections[dimension].upsert_batch(records)
         count += len(rows)
         last_fd = rows[-1][0]
+        LOGGER.info('Confirmed %d vectors this run. Resume cursor --after-fd %s', count, last_fd)
 
 
-async def _main(batch_size: int):
+async def _main(batch_size: int, after_fd: str):
     conn = await connect()
     try:
-        count = await rebuild(conn, batch_size)
+        count = await rebuild(conn, batch_size, after_fd=after_fd)
         print(f'Rebuilt {count} published fault document vectors.')
     finally:
         conn.close()
@@ -50,4 +55,8 @@ async def _main(batch_size: int):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--batch-size', type=int, default=128)
-    asyncio.run(_main(parser.parse_args().batch_size))
+    parser.add_argument('--after-fd', default='', help='resume after the last confirmed FD cursor for this rebuild')
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING)
+    LOGGER.setLevel(logging.INFO)
+    asyncio.run(_main(args.batch_size, args.after_fd))

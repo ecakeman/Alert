@@ -136,8 +136,6 @@ services:
     depends_on:
       alertflow:
         condition: service_healthy
-      chroma:
-        condition: service_healthy
 
   knowledge-agent:
     profiles: ["knowledge"]
@@ -169,8 +167,6 @@ services:
       - knowledge-data:/data/knowledge
     depends_on:
       mysql:
-        condition: service_healthy
-      chroma:
         condition: service_healthy
 
 volumes:

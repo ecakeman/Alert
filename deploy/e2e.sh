@@ -108,10 +108,18 @@ sys.exit(0 if (text or content_json) else 1)
 }
 
 # ---------- 启动服务并等待就绪 ----------
-if [[ "${ALERTFLOW_SKIP_IMAGE_BUILD:-}" == "1" ]]; then
-  docker compose up -d --no-build
+build_flag=--build
+[[ "${ALERTFLOW_SKIP_IMAGE_BUILD:-}" == 1 ]] && build_flag=--no-build
+cold_chroma="${ALERTFLOW_DRILL_COLD_CHROMA:-0}"
+if [[ "$cold_chroma" == 1 ]]; then
+  [[ -n "${COMPOSE_PROJECT_NAME:-}" ]] || fail '冷启动演练需要指定独立的 COMPOSE_PROJECT_NAME'
+  [[ -z "$(docker compose ps -q agent chroma)" ]] || fail '请先停止演练项目中的 agent 和 chroma'
+  services=(frontend agent fault redis)
+  [[ "$KNOWLEDGE_ON" == true ]] && services+=(knowledge-agent)
+  docker compose up -d "$build_flag" "${services[@]}"
+  [[ -z "$(docker compose ps -q chroma)" ]] || fail 'Agent 冷启动意外拉起了 Chroma'
 else
-  docker compose up -d --build
+  docker compose up -d "$build_flag"
 fi
 
 for _ in $(seq 1 60); do
@@ -315,6 +323,15 @@ else
   echo "诊断模型: ScriptedModel（链路验证，非真实模型质量）"
 fi
 
+if [[ "$cold_chroma" == 1 ]]; then
+  # 首轮诊断已实际查询历史故障并在 MySQL 保存报告。保持同一 Agent 进程，恢复 Chroma。
+  agent_started_at="$(docker inspect --format '{{.State.StartedAt}}' "$(docker compose ps -q agent)")"
+  logs="$(docker compose logs --since "$agent_started_at" --no-log-prefix agent)"
+  [[ "$logs" == *'Chroma fault search degraded'* ]] || fail '缺少本轮检索降级日志'
+  docker compose up -d --wait --wait-timeout 90 chroma
+  echo 'Chroma 离线时 Agent 已完成诊断。现在恢复向量服务。'
+fi
+
 # ---------- 6. 恢复故障，上报告警恢复事件，等待 Episode 归档 ----------
 RECOVER_CODE="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' -X POST "${FAULT_URL}/recover" || true)"
 [[ "$RECOVER_CODE" == "204" ]] || fail "POST ${FAULT_URL}/recover 返回 HTTP ${RECOVER_CODE:-连接失败}"
@@ -390,11 +407,19 @@ docker compose exec -T agent python - <<PY
 import asyncio
 import os
 from alertflow_agent.fd import connect, search_faults
+from alertflow_agent.fault_vectors import FaultVectors
+from alertflow_agent.textutil import embed
 
 async def main():
     conn = await connect(os.environ["ALERTFLOW_DATABASE_URL"])
     try:
         hits = await search_faults(conn, "${SID}", "pool exhausted")
+        async with conn.cursor() as cur:
+            await cur.execute('SELECT published_revision FROM fault_documents WHERE episode_id=%s', ("${EP}",))
+            (published,) = await cur.fetchone()
+        vectors = FaultVectors()
+        candidates = await vectors.candidates("${SID}", True, embed("pool exhausted", vectors.dimension), 20)
+        assert published in candidates, 'Chroma did not return the published MySQL revision'
     finally:
         await conn.ensure_closed()
     assert hits, "fd was not retrieved"
