@@ -45,6 +45,13 @@ def upload(api, space, content, doc=None):
     return result.json()
 
 
+def test_business_session_uses_read_committed_and_utc():
+    with engine.connect() as conn:
+        isolation, time_zone = conn.exec_driver_sql('SELECT @@SESSION.transaction_isolation, @@SESSION.time_zone').one()
+    assert isolation == 'READ-COMMITTED'
+    assert time_zone == '+00:00'
+
+
 def test_health_detects_database_outage_and_recovers(api, monkeypatch):
     from sqlalchemy.exc import OperationalError
     from app import db

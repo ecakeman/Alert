@@ -14,7 +14,7 @@ def connection_options(dsn: str | None = None) -> dict:
         "host": url.hostname or "localhost", "port": url.port or 3306,
         "user": unquote(url.username or ""), "password": unquote(url.password or ""),
         "database": unquote(url.path[1:]), "charset": "utf8mb4", "autocommit": True,
-        "init_command": "SET time_zone = '+00:00'",
+        "init_command": "SET SESSION time_zone = '+00:00', transaction_isolation = 'READ-COMMITTED'",
     }
     query = parse_qs(url.query)
     if "unix_socket" in query:
