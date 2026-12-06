@@ -1,6 +1,8 @@
 # 本地运行验收
 
-## 2026-12-06 · MySQL 8.4 + Chroma 1.5.9
+最新一轮验收还覆盖了 Chroma 冷启动、整卷丢失、MySQL 停机、事务锁范围和旧库序列水位。[存储修复与验收记录](mysql-chroma-acceptance.md)
+
+## 2026-12-06 · 首轮 MySQL 8.4 + Chroma 1.5.9 演练
 
 在专用 Docker Compose 项目中从空数据卷启动仓库镜像，使用真实 HTTP 故障目标、Kafka、MySQL 和 Chroma。两次运行均使用 `ScriptedModel`。监控恢复后，应用仍为 `UNKNOWN` 时故障保持活动。应用明确上报 `NORMAL` 后完成诊断并归档，故障文档可检索，MySQL 归档回执指向同一发布版本。[复现命令与存储配置](../engineering/mysql-chroma.md)
 

@@ -49,6 +49,8 @@ flowchart LR
 
 Go 在同一 MySQL 事务中写入任务和待发送通知，再通过 Kafka 和 gRPC 派发任务。Python 将诊断检查点、报告和历史故障写入 MySQL。Chroma 保存按版本标识的向量，分别检索同服务和跨服务的故障案例。向量写入成功、归档回执通过后，MySQL 发布可见版本。查询按该版本读取原文。可选手册库使用独立的数据库与向量集合。Redis 用于查询缓存。
 
+历史故障的 `deterministic-v1` 对词元做带符号的哈希，默认生成 384 维向量，相似度主要反映词元重叠。Chroma 离线时，主 Agent 可启动并使用 MySQL 关键词检索。恢复后，后续查询会重新尝试向量检索。[故障恢复与迁移验收记录](docs/evidence/mysql-chroma-acceptance.md)
+
 已有 PostgreSQL 安装请先备份并在独立环境演练离线迁移。新部署直接使用默认 Compose。[存储配置、旧库迁移与验证](docs/engineering/mysql-chroma.md)
 
 ## 界面预览

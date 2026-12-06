@@ -13,6 +13,16 @@
 
 主 Agent 在 Chroma 连接失败或读取超时时仍可用 MySQL 关键词检索。归档写入超时会留下可重试的索引任务。两种服务默认等待 Chroma 10 秒，可用 `CHROMA_HTTP_TIMEOUT_SECONDS` 调整。故障检索的每个向量分支取 20 个可见版本，遇到旧向量会扩大搜索，最多检查 4096 个候选。生产评估应使用实际语料测量前五条命中和 P95 延迟。
 
+故障向量 `deterministic-v1` 对英文词元和中文单字做带符号的哈希，再归一化。相似度来自词元重叠和哈希碰撞，其结果可以从正文确定性地复现。手册向量则由配置的 embedding 服务生成。
+
+MySQL 和 Chroma 各自提交写入。Python 先在 MySQL 提交索引任务与不可变版本，再以版本 ID 向 Chroma 执行 `upsert`。若向量已写入而确认丢失，重试仍指向同一个 ID。Go 读到该任务与执行代次的索引确认后，才在业务事务内发布。检索还要用 MySQL 的发布指针复核候选，因此删除、撤下或替换的版本可以立即失效。[Chroma 的 upsert 语义](https://docs.trychroma.com/docs/collections/update-data) · [项目故障注入与验收结果](../evidence/mysql-chroma-acceptance.md)
+
+Compose 允许主 Agent 在 Chroma 离线时启动。首次查询失败会记录 `Chroma fault search degraded` 及原因。检索到 MySQL 已发布的向量候选后会记录 `Chroma fault search recovered`。若已达到业务任务的重试上限，恢复 Chroma 后可按现有 HTTP 接口重试归档。可用专用 Compose 项目复现冷启动，下列命令会创建演练数据。[任务重试接口](runtime-and-http.md) · [验收记录](../evidence/mysql-chroma-acceptance.md)
+
+```bash
+ALERTFLOW_DRILL_COLD_CHROMA=1 COMPOSE_PROJECT_NAME=alertflow-cold-drill bash deploy/e2e.sh
+```
+
 ## 已有 PostgreSQL 安装
 
 先停止旧服务写入和任务消费者，保存原数据库、Kafka 消费位点和已上传手册文件的一致快照。导入工具支持 Goose 已升级至 00005 的 PostgreSQL 源库，目标为已建表的空 MySQL 和专用 Chroma 实例。切换前用副本演练，按数据量预留事务、索引和日志空间。[原版本的 PostgreSQL 迁移文件](https://github.com/ecakeman/Alert/tree/7557a48de68053f2198d0650f0f86c598f7c0cf6/backend/internal/db/migrations)
@@ -48,6 +58,8 @@
 docker compose -f deploy/docker-compose.yml run --rm --no-deps agent \
   python -m alertflow_agent.rebuild_fault_index --batch-size 128
 ```
+
+每批向量写入获得确认后，命令会输出最后一个故障文档的 `--after-fd` 游标。同一次恢复中断时，可从该游标继续，也可从头运行。若重新更换了 Chroma 卷，应从头读取。需要核对完整恢复数量时，在固定的 MySQL 快照或暂停发布的窗口运行，并对比全部已发布版本的 ID。手册重建使用新的集合前缀，完成全部写入后再在 MySQL 中切换引用。[手册恢复流程](../../deploy/knowledge/README.md)
 
 ## 开发测试
 
