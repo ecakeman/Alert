@@ -42,13 +42,13 @@ func (s *Store) GetEpisode(ctx context.Context, id uuid.UUID) (EpisodeView, erro
 		SELECT e.episode_id, e.service_id, sv.name, e.status, e.resolution_pending, e.started_by, e.started_at,
 		       e.resolved_at, e.archived_at, e.input_hash, e.input_version, e.processed_input_version,
 		       e.final_input_version, m.status, a.status, t.task_id, t.status, t.task_type, e.updated_at
-		FROM system.episodes e
-		JOIN system.services sv ON sv.service_id=e.service_id
-		JOIN system.service_source_states m ON m.service_id=e.service_id AND m.source='MONITOR'
-		JOIN system.service_source_states a ON a.service_id=e.service_id AND a.source='APP'
-		LEFT JOIN system.agent_tasks t ON t.episode_id=e.episode_id
+		FROM alertflow_system.episodes e
+		JOIN alertflow_system.services sv ON sv.service_id=e.service_id
+		JOIN alertflow_system.service_source_states m ON m.service_id=e.service_id AND m.source='MONITOR'
+		JOIN alertflow_system.service_source_states a ON a.service_id=e.service_id AND a.source='APP'
+		LEFT JOIN alertflow_system.agent_tasks t ON t.episode_id=e.episode_id
 		  AND t.status IN ('PENDING','DISPATCHED','RUNNING','RETRY_WAIT')
-		WHERE e.episode_id=$1`, id).Scan(
+		WHERE e.episode_id=?`, id).Scan(
 		&v.EpisodeID, &v.ServiceID, &v.ServiceName, &v.Status, &v.ResolutionPending, &v.StartedBy, &v.StartedAt,
 		&resolved, &archived, &v.InputHash, &v.InputVersion, &v.ProcessedInputVersion, &final,
 		&v.MonitorStatus, &v.AppStatus, &taskID, &taskStatus, &taskType, &v.UpdatedAt)
@@ -91,10 +91,10 @@ func (s *Store) ServiceTimeline(ctx context.Context, serviceID uuid.UUID, limit 
 	}
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT point_id, observed_at, received_at, check_status, diagnostic_fields
-		FROM system.service_monitor_points
-		WHERE service_id=$1
+		FROM alertflow_system.service_monitor_points
+		WHERE service_id=?
 		ORDER BY point_seq DESC
-		LIMIT $2`, serviceID, limit)
+		LIMIT ?`, serviceID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +140,7 @@ func (s *Store) EpisodeTimeline(ctx context.Context, episodeID uuid.UUID) (map[s
 	if err := s.DB.QueryRowContext(ctx, `
 		SELECT current_monitor_projection, monitor_start_point_seq,
 		       CASE WHEN resolution_pending OR status IN ('RESOLVED', 'ARCHIVED') THEN COALESCE(monitor_point_watermark, 0) END
-		FROM system.episodes WHERE episode_id=$1`, episodeID).Scan(&proj, &start, &end); err != nil {
+		FROM alertflow_system.episodes WHERE episode_id=?`, episodeID).Scan(&proj, &start, &end); err != nil {
 		return nil, err
 	}
 	points, err := s.episodeMonitorPoints(ctx, ep.ServiceID, firstMonitorSeq(ep.StartedBy, start), end)
@@ -149,7 +149,7 @@ func (s *Store) EpisodeTimeline(ctx context.Context, episodeID uuid.UUID) (map[s
 	}
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT event_record_id, event_id, event_kind, COALESCE(health_status,''), event_time, received_at, payload
-		FROM system.episode_app_events WHERE episode_id=$1 ORDER BY event_seq`, episodeID)
+		FROM alertflow_system.episode_app_events WHERE episode_id=? ORDER BY event_seq`, episodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +174,7 @@ func (s *Store) EpisodeTimeline(ctx context.Context, episodeID uuid.UUID) (map[s
 	}
 	refRows, err := s.DB.QueryContext(ctx, `
 		SELECT artifact_type, artifact_version, storage_key, content_type, content_hash, updated_at
-		FROM system.episode_artifact_refs WHERE episode_id=$1`, episodeID)
+		FROM alertflow_system.episode_artifact_refs WHERE episode_id=?`, episodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -216,13 +216,13 @@ func (s *Store) episodeMonitorPoints(ctx context.Context, serviceID uuid.UUID, f
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT p.point_seq, p.target_id, COALESCE(t.target_key,''), COALESCE(t.target_type,''),
 		       p.observed_at, p.check_status,
-		       COALESCE(p.diagnostic_fields->>'status_class',''),
-		       COALESCE(p.diagnostic_fields->>'error_class','')
-		FROM system.service_monitor_points p
-		LEFT JOIN system.service_monitor_targets t ON t.target_id=p.target_id
-		WHERE p.service_id=$1 AND p.point_seq >= $2 AND ($3::bigint IS NULL OR p.point_seq <= $3)
+		       COALESCE(p.diagnostic_fields->>'$.status_class',''),
+		       COALESCE(p.diagnostic_fields->>'$.error_class','')
+		FROM alertflow_system.service_monitor_points p
+		LEFT JOIN alertflow_system.service_monitor_targets t ON t.target_id=p.target_id
+		WHERE p.service_id=? AND p.point_seq >= ? AND (? IS NULL OR p.point_seq <= ?)
 		ORDER BY p.point_seq DESC
-		LIMIT 200`, serviceID, firstSeq, end)
+		LIMIT 200`, serviceID, firstSeq, end, end)
 	if err != nil {
 		return nil, err
 	}
@@ -272,13 +272,13 @@ func (s *Store) EpisodeInput(ctx context.Context, taskID, episodeID uuid.UUID, v
 		SELECT e.episode_id, e.service_id, sv.name, v.input_version, v.input_hash, v.monitor_projection,
 		       v.monitor_point_watermark, v.app_event_watermark, e.started_at, e.started_by, e.monitor_start_point_seq,
 		       t.execution_generation, t.task_type, t.input_version_from, t.input_version_to
-		FROM system.agent_tasks t
-		JOIN system.episodes e ON e.episode_id=t.episode_id
-		JOIN system.services sv ON sv.service_id=e.service_id
-		JOIN system.episode_input_versions v ON v.episode_id=e.episode_id AND v.input_version=$4
-		WHERE t.task_id=$1 AND t.episode_id=$2 AND t.execution_generation=$3
-		  AND t.task_type='DIAGNOSIS' AND t.input_version_to=$4`,
-		taskID, episodeID, generation, version).Scan(
+		FROM alertflow_system.agent_tasks t
+		JOIN alertflow_system.episodes e ON e.episode_id=t.episode_id
+		JOIN alertflow_system.services sv ON sv.service_id=e.service_id
+		JOIN alertflow_system.episode_input_versions v ON v.episode_id=e.episode_id AND v.input_version=?
+		WHERE t.task_id=? AND t.episode_id=? AND t.execution_generation=?
+		  AND t.task_type='DIAGNOSIS' AND t.input_version_to=?`,
+		version, taskID, episodeID, generation, version).Scan(
 		&snap.EpisodeID, &snap.ServiceID, &snap.ServiceName, &snap.InputVersion, &snap.InputHash, &snap.Projection,
 		&snap.PointWatermark, &snap.EventWatermark, &snap.StartedAt, &snap.StartedBy, &snap.MonitorStart,
 		&snap.Generation, &snap.TaskType, &snap.VersionFrom, &snap.VersionTo)
@@ -301,17 +301,17 @@ func (s *Store) QueryTimeline(ctx context.Context, taskID, episodeID uuid.UUID, 
 	exact := len(pointIDs) > 0 || len(eventIDs) > 0
 	var records []TimelineRecord
 	pointQuery := `
-		SELECT point_id::text, observed_at, received_at, check_status, raw_result, diagnostic_fields
-		FROM system.service_monitor_points
-		WHERE service_id=$1
-		  AND point_seq >= $2
-		  AND point_seq <= $3`
+		SELECT point_id, observed_at, received_at, check_status, raw_result, diagnostic_fields
+		FROM alertflow_system.service_monitor_points
+		WHERE service_id=?
+		  AND point_seq >= ?
+		  AND point_seq <= ?`
 	args := []any{snap.ServiceID, firstMonitorSeq(snap.StartedBy, snap.MonitorStart), snap.PointWatermark}
 	if exact {
-		pointQuery += ` AND point_id::text = ANY($4::text[])`
-		args = append(args, pointIDs)
+		pointQuery += ` AND point_id IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin PATH '$')) AS j)`
+		args = append(args, string(jsonStringList(pointIDs)))
 	} else {
-		pointQuery += ` AND observed_at BETWEEN $4 AND $5`
+		pointQuery += ` AND observed_at BETWEEN ? AND ?`
 		args = append(args, start, end)
 	}
 	pointQuery += ` ORDER BY point_seq`
@@ -337,16 +337,16 @@ func (s *Store) QueryTimeline(ctx context.Context, taskID, episodeID uuid.UUID, 
 		return nil, err
 	}
 	eventQuery := `
-		SELECT event_record_id::text, event_time, received_at, event_kind, COALESCE(health_status,''), payload
-		FROM system.episode_app_events
-		WHERE episode_id=$1
-		  AND event_seq <= $2`
+		SELECT event_record_id, event_time, received_at, event_kind, COALESCE(health_status,''), payload
+		FROM alertflow_system.episode_app_events
+		WHERE episode_id=?
+		  AND event_seq <= ?`
 	eargs := []any{episodeID, snap.EventWatermark}
 	if exact {
-		eventQuery += ` AND event_record_id::text = ANY($3::text[])`
-		eargs = append(eargs, eventIDs)
+		eventQuery += ` AND event_record_id IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin PATH '$')) AS j)`
+		eargs = append(eargs, string(jsonStringList(eventIDs)))
 	} else {
-		eventQuery += ` AND event_time BETWEEN $3 AND $4`
+		eventQuery += ` AND event_time BETWEEN ? AND ?`
 		eargs = append(eargs, start, end)
 	}
 	eventQuery += ` ORDER BY event_seq`
@@ -384,8 +384,8 @@ type DueTarget struct {
 func (s *Store) ListDueTargets(ctx context.Context) ([]DueTarget, error) {
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT t.service_id, t.target_id, t.target_type, t.address, t.config, t.interval_ms, t.timeout_ms
-		FROM system.service_monitor_targets t
-		JOIN system.services s ON s.service_id=t.service_id
+		FROM alertflow_system.service_monitor_targets t
+		JOIN alertflow_system.services s ON s.service_id=t.service_id
 		WHERE t.enabled AND s.enabled AND t.deleted_at IS NULL AND s.deleted_at IS NULL`)
 	if err != nil {
 		return nil, err

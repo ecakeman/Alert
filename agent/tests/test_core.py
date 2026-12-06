@@ -1,17 +1,14 @@
 import asyncio
 import json
-import os
-import time
 import uuid
 from datetime import datetime, timezone
 
 import httpx
 import pytest
 
-os.environ.setdefault("ALERTFLOW_DATABASE_URL", "postgres://alertflow:alertflow@127.0.0.1:55433/alertflow?sslmode=disable")
-
 from alertflow_agent.artifacts import write_artifact
-from alertflow_agent.fd import connect, save_fault_document, search_faults, stable_fd_id
+from alertflow_agent.db import connect
+from alertflow_agent.fd import save_fault_document, search_faults, stable_fd_id
 from alertflow_agent.receipts import accept_task, advisory_lock, advisory_unlock
 from alertflow_agent.schemas import FaultSearchIndex, QueryTimelineInput
 from alertflow_agent.textutil import rrf
@@ -40,17 +37,9 @@ class FakeGateway:
         self.registered.append(artifact_type)
 
     async def save_fault(self, task, investigation, report, index):
-        return await save_fault_document(self.db, task["episode_id"], task["service_id"], investigation, report, index)
-
-
-@pytest.fixture
-async def db():
-    conn = await connect()
-    async with conn.cursor() as cur:
-        await cur.execute("TRUNCATE cognitive.fault_documents, cognitive.episode_artifacts, cognitive.agent_task_receipts")
-    await conn.commit()
-    yield conn
-    await conn.close()
+        self.fault_job = await save_fault_document(self.db, task["episode_id"], task["service_id"], investigation,
+                                                  report, index, task_id=task['task_id'], generation=task['execution_generation'])
+        return self.fault_job.fd_id
 
 
 def test_rrf_dedup():
@@ -83,13 +72,13 @@ async def test_advisory_lock_blocks_other_connection(db):
     key = await advisory_lock(db, "diagnosis:same")
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(advisory_lock(other, "diagnosis:same"), timeout=0.3)
-    await other.close()
+    other.close()
     await advisory_unlock(db, key)
     again = await connect()
     try:
         await asyncio.wait_for(advisory_lock(again, "diagnosis:same"), timeout=1)
     finally:
-        await again.close()
+        again.close()
 
 
 async def test_artifact_version_conflict(db):
@@ -116,7 +105,7 @@ async def test_diagnosis_writes_artifacts_once_per_task(db):
     await run_diagnosis(ScriptedModel(), gateway, task)
     await run_diagnosis(ScriptedModel(), gateway, task)
     async with db.cursor() as cur:
-        await cur.execute("SELECT content_text FROM cognitive.episode_artifacts WHERE episode_id=%s AND artifact_type='INVESTIGATION'", (episode_id,))
+        await cur.execute("SELECT content_text FROM episode_artifacts WHERE episode_id=%s AND artifact_type='INVESTIGATION'", (episode_id,))
         text = (await cur.fetchone())[0]
     assert text.count(task["task_id"]) == 1
     assert gateway.registered.count("INVESTIGATION") == 2
@@ -139,8 +128,14 @@ async def test_archive_search_roundtrip(db):
 
     fd_id = await run_archive(Model(), gateway, task)
     assert fd_id == stable_fd_id(episode)
-    again = await save_fault_document(db, episode, service, "doc", {"summary": "连接池耗尽"}, FaultSearchIndex(summary="连接池耗尽", symptoms=["pool exhausted"], observations=["pool exhausted"], diagnosis=["数据库连接池耗尽"]))
-    assert again == fd_id
+    again = await save_fault_document(db, episode, service, "doc", {"summary": "连接池耗尽"},
+                                      FaultSearchIndex(summary="连接池耗尽"), task_id=task['task_id'], generation=1)
+    assert again.fd_id == fd_id and again.index_revision == gateway.fault_job.index_revision
+    assert await search_faults(db, service, "连接池耗尽") == []
+    # Isolate the Python consumer from the Go registration RPC, covered by the gateway and E2E suites.
+    async with db.cursor() as cur:
+        await cur.execute("UPDATE fault_documents SET index_status='READY', published_revision=%s WHERE fd_id=%s",
+                          (again.index_revision, fd_id))
     hits = await search_faults(db, service, "连接池耗尽")
     assert hits and hits[0]["fd_id"] == fd_id
     assert "investigation_content" in hits[0]

@@ -99,7 +99,7 @@ func TestQueryTimelineReadsOpeningEventWithinFrozenVersion(t *testing.T) {
 		t.Fatalf("episode=%+v err=%v", ep, err)
 	}
 	var eventID string
-	if err := s.DB.QueryRow(`SELECT event_record_id FROM system.episode_app_events WHERE episode_id=$1`, episode).Scan(&eventID); err != nil {
+	if err := s.DB.QueryRow(`SELECT event_record_id FROM alertflow_system.episode_app_events WHERE episode_id=?`, episode).Scan(&eventID); err != nil {
 		t.Fatal(err)
 	}
 	// 后来的监控/应用输入即使在查询时间窗内，也不属于版本一。
@@ -114,7 +114,7 @@ func TestQueryTimelineReadsOpeningEventWithinFrozenVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	var laterID string
-	if err := s.DB.QueryRow(`SELECT event_record_id FROM system.episode_app_events WHERE episode_id=$1 AND event_id=$2`, episode, next.EventID).Scan(&laterID); err != nil {
+	if err := s.DB.QueryRow(`SELECT event_record_id FROM alertflow_system.episode_app_events WHERE episode_id=? AND event_id=?`, episode, next.EventID).Scan(&laterID); err != nil {
 		t.Fatal(err)
 	}
 	query := func(pointIDs, eventIDs []string) []TimelineRecord {

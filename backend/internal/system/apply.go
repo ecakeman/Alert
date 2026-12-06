@@ -121,7 +121,7 @@ func (s *Store) ApplyMonitorSamples(ctx context.Context, samples []MonitorSample
 			}
 			// insertEpisode 默认以最新采样为起点；批量创建必须保留整批可见性。
 			if len(samples) > 1 {
-				if _, err := tx.ExecContext(ctx, `UPDATE system.episodes SET monitor_start_point_seq=$2 WHERE episode_id=$1`, ep.ID, firstPointSeq); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE alertflow_system.episodes SET monitor_start_point_seq=? WHERE episode_id=?`, firstPointSeq, ep.ID); err != nil {
 					return err
 				}
 				ep.MonitorStart = sql.NullInt64{Int64: firstPointSeq, Valid: true}
@@ -165,8 +165,8 @@ func applyMonitorTargetSample(ctx context.Context, tx *sql.Tx, sample MonitorSam
 	var enabled bool
 	err := tx.QueryRowContext(ctx, `
 		SELECT failure_threshold, recovery_threshold, enabled
-		FROM system.service_monitor_targets
-		WHERE target_id=$1 AND service_id=$2 AND deleted_at IS NULL`, sample.TargetID, sample.ServiceID).
+		FROM alertflow_system.service_monitor_targets
+		WHERE target_id=? AND service_id=? AND deleted_at IS NULL`, sample.TargetID, sample.ServiceID).
 		Scan(&failTh, &recTh, &enabled)
 	if err == sql.ErrNoRows {
 		return uuid.Nil, 0, errCode("TARGET_NOT_FOUND", "monitor target not found", 404)
@@ -181,7 +181,7 @@ func applyMonitorTargetSample(ctx context.Context, tx *sql.Tx, sample MonitorSam
 	var fails, oks int
 	err = tx.QueryRowContext(ctx, `
 		SELECT status, consecutive_failures, consecutive_successes
-		FROM system.service_monitor_target_states WHERE target_id=$1 FOR UPDATE`, sample.TargetID).
+		FROM alertflow_system.service_monitor_target_states WHERE target_id=? FOR UPDATE`, sample.TargetID).
 		Scan(&status, &fails, &oks)
 	if err != nil {
 		return uuid.Nil, 0, err
@@ -217,13 +217,15 @@ func applyMonitorTargetSample(ctx context.Context, tx *sql.Tx, sample MonitorSam
 		checkStatus = "SUCCESS"
 	}
 	pointID := uuid.New()
-	var pointSeq int64
-	err = tx.QueryRowContext(ctx, `
-		INSERT INTO system.service_monitor_points
+	insert, err := tx.ExecContext(ctx, `
+		INSERT INTO alertflow_system.service_monitor_points
 		(point_id, service_id, target_id, observed_at, received_at, check_status, raw_result, diagnostic_fields)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-		RETURNING point_seq`,
-		pointID, sample.ServiceID, sample.TargetID, sample.ObservedAt.UTC(), now, checkStatus, raw, rawFields).Scan(&pointSeq)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		pointID, sample.ServiceID, sample.TargetID, sample.ObservedAt.UTC(), now, checkStatus, string(raw), string(rawFields))
+	if err != nil {
+		return uuid.Nil, 0, err
+	}
+	pointSeq, err := insert.LastInsertId()
 	if err != nil {
 		return uuid.Nil, 0, err
 	}
@@ -234,12 +236,12 @@ func applyMonitorTargetSample(ctx context.Context, tx *sql.Tx, sample MonitorSam
 		lastFail = sql.NullTime{Time: sample.ObservedAt.UTC(), Valid: true}
 	}
 	_, err = tx.ExecContext(ctx, `
-		UPDATE system.service_monitor_target_states
-		SET status=$2, consecutive_failures=$3, consecutive_successes=$4,
-		    last_check_at=$5, last_success_at=COALESCE($6::timestamptz, last_success_at),
-		    last_failure_at=COALESCE($7::timestamptz, last_failure_at), last_point_seq=$8, updated_at=$5
-		WHERE target_id=$1`,
-		sample.TargetID, status, fails, oks, now, lastOK, lastFail, pointSeq)
+		UPDATE alertflow_system.service_monitor_target_states
+		SET status=?, consecutive_failures=?, consecutive_successes=?,
+		    last_check_at=?, last_success_at=COALESCE(?, last_success_at),
+		    last_failure_at=COALESCE(?, last_failure_at), last_point_seq=?, updated_at=?
+		WHERE target_id=?`,
+		status, fails, oks, now, lastOK, lastFail, pointSeq, now, sample.TargetID)
 	if err != nil {
 		return uuid.Nil, 0, err
 	}
@@ -280,8 +282,8 @@ func (s *Store) ApplyAppEvent(ctx context.Context, serviceID uuid.UUID, ev AppEv
 		var storedBody []byte
 		qerr := tx.QueryRowContext(ctx, `
 			SELECT request_hash, response_status, response_body
-			FROM system.application_event_receipts
-			WHERE service_id=$1 AND producer_id=$2 AND event_id=$3`,
+			FROM alertflow_system.application_event_receipts
+			WHERE service_id=? AND producer_id=? AND event_id=?`,
 			serviceID, ev.ProducerID, ev.EventID).Scan(&storedHash, &storedStatus, &storedBody)
 		if qerr == nil {
 			if storedHash != hash {
@@ -310,9 +312,9 @@ func (s *Store) ApplyAppEvent(ctx context.Context, serviceID uuid.UUID, ev AppEv
 			episode = id
 		}
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO system.application_event_receipts
+			INSERT INTO alertflow_system.application_event_receipts
 			(receipt_id, service_id, producer_id, event_id, request_hash, episode_id, response_status, response_body, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			VALUES (?,?,?,?,?,?,?,?,?)`,
 			uuid.New(), serviceID, ev.ProducerID, ev.EventID, hash, episode, status, rawBody, s.now())
 		if err != nil {
 			return err
@@ -334,7 +336,7 @@ func (s *Store) applyNewAppEvent(ctx context.Context, tx *sql.Tx, serviceID uuid
 		return nil, 0, errCode("VALIDATION", "health_status must be ABNORMAL or NORMAL", 400)
 	}
 	var authority string
-	if err := tx.QueryRowContext(ctx, `SELECT authority_producer_id FROM system.services WHERE service_id=$1`, serviceID).Scan(&authority); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT authority_producer_id FROM alertflow_system.services WHERE service_id=?`, serviceID).Scan(&authority); err != nil {
 		return nil, 0, err
 	}
 	if ev.ProducerID != authority {
@@ -344,8 +346,8 @@ func (s *Store) applyNewAppEvent(ctx context.Context, tx *sql.Tx, serviceID uuid
 	if ev.EventKind == "HEALTH_STATUS" && ev.SourceRevision != nil {
 		var last sql.NullInt64
 		if err := tx.QueryRowContext(ctx, `
-			SELECT last_source_revision FROM system.service_source_states
-			WHERE service_id=$1 AND source='APP'`, serviceID).Scan(&last); err != nil {
+			SELECT last_source_revision FROM alertflow_system.service_source_states
+			WHERE service_id=? AND source='APP'`, serviceID).Scan(&last); err != nil {
 			return nil, 0, err
 		}
 		if last.Valid && *ev.SourceRevision <= last.Int64 {
@@ -377,11 +379,11 @@ func (s *Store) applyNewAppEvent(ctx context.Context, tx *sql.Tx, serviceID uuid
 			rev = sql.NullInt64{Int64: *ev.SourceRevision, Valid: true}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE system.service_source_states
-			SET status=$2, last_event_id=$3, last_event_time=$4, last_received_at=$5,
-			    last_source_revision=COALESCE($6::bigint, last_source_revision), updated_at=$5
-			WHERE service_id=$1 AND source='APP'`,
-			serviceID, app, ev.EventID, ev.EventTime.UTC(), now, rev); err != nil {
+			UPDATE alertflow_system.service_source_states
+			SET status=?, last_event_id=?, last_event_time=?, last_received_at=?,
+			    last_source_revision=COALESCE(?, last_source_revision), updated_at=?
+			WHERE service_id=? AND source='APP'`,
+			app, ev.EventID, ev.EventTime.UTC(), now, rev, now, serviceID); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -404,10 +406,10 @@ func (s *Store) applyNewAppEvent(ctx context.Context, tx *sql.Tx, serviceID uuid
 		}
 		recordID := uuid.New()
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO system.episode_app_events
+			INSERT INTO alertflow_system.episode_app_events
 			(event_record_id, episode_id, service_id, producer_id, event_id, event_kind, health_status,
 			 event_time, received_at, source_revision, schema_version, payload)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 			recordID, ep.ID, serviceID, ev.ProducerID, ev.EventID, ev.EventKind, nullStr(ev.HealthStatus),
 			ev.EventTime.UTC(), now, ev.SourceRevision, ev.SchemaVersion, payload)
 		if err != nil {
@@ -451,14 +453,14 @@ func nullStr(s string) any {
 func sourceStatus(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, source string) (string, error) {
 	var status string
 	err := tx.QueryRowContext(ctx, `
-		SELECT status FROM system.service_source_states WHERE service_id=$1 AND source=$2`, serviceID, source).Scan(&status)
+		SELECT status FROM alertflow_system.service_source_states WHERE service_id=? AND source=?`, serviceID, source).Scan(&status)
 	return status, err
 }
 
 func setSourceStatus(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, source, status string, now time.Time) error {
 	_, err := tx.ExecContext(ctx, `
-		UPDATE system.service_source_states SET status=$3, updated_at=$4
-		WHERE service_id=$1 AND source=$2`, serviceID, source, status, now)
+		UPDATE alertflow_system.service_source_states SET status=?, updated_at=?
+		WHERE service_id=? AND source=?`, status, now, serviceID, source)
 	return err
 }
 
@@ -466,12 +468,12 @@ func setSourceStatus(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, sourc
 func aggregateMonitor(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID) (string, error) {
 	var status string
 	err := tx.QueryRowContext(ctx, `
-		SELECT CASE WHEN bool_or(st.status='ABNORMAL') THEN 'ABNORMAL'
-		            WHEN bool_and(st.status='NORMAL') THEN 'NORMAL'
+		SELECT CASE WHEN MAX(st.status='ABNORMAL') = 1 THEN 'ABNORMAL'
+		            WHEN MIN(st.status='NORMAL') = 1 THEN 'NORMAL'
 		            ELSE 'UNKNOWN' END
-		FROM system.service_monitor_targets t
-		JOIN system.service_monitor_target_states st ON st.target_id=t.target_id
-		WHERE t.service_id=$1 AND t.enabled AND t.is_required AND t.deleted_at IS NULL`, serviceID).Scan(&status)
+		FROM alertflow_system.service_monitor_targets t
+		JOIN alertflow_system.service_monitor_target_states st ON st.target_id=t.target_id
+		WHERE t.service_id=? AND t.enabled AND t.is_required AND t.deleted_at IS NULL`, serviceID).Scan(&status)
 	return status, err
 }
 
@@ -485,9 +487,9 @@ func reconcileMonitorTargets(ctx context.Context, tx *sql.Tx, serviceID uuid.UUI
 		return err
 	}
 	if status != StatusNormal {
-		_, err = tx.ExecContext(ctx, `UPDATE system.episodes
-			SET resolution_pending=FALSE, resolution_pending_at=NULL, final_input_version=NULL, updated_at=$2
-			WHERE service_id=$1 AND status='ACTIVE' AND resolution_pending`, serviceID, now)
+		_, err = tx.ExecContext(ctx, `UPDATE alertflow_system.episodes
+			SET resolution_pending=FALSE, resolution_pending_at=NULL, final_input_version=NULL, updated_at=?
+			WHERE service_id=? AND status='ACTIVE' AND resolution_pending`, now, serviceID)
 	}
 	return err
 }
@@ -497,8 +499,8 @@ func lockActiveEpisode(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID) (*e
 		SELECT episode_id, service_id, status, resolution_pending, started_by, started_at,
 		       monitor_start_point_seq, monitor_point_watermark, current_monitor_projection,
 		       input_hash, input_version, processed_input_version, final_input_version
-		FROM system.episodes
-		WHERE service_id=$1 AND status='ACTIVE'
+		FROM alertflow_system.episodes
+		WHERE service_id=? AND status='ACTIVE'
 		FOR UPDATE`, serviceID)
 	ep, err := scanEpisode(row)
 	if err == sql.ErrNoRows {
@@ -512,7 +514,7 @@ func lockEpisode(ctx context.Context, tx *sql.Tx, episodeID uuid.UUID) (*episode
 		SELECT episode_id, service_id, status, resolution_pending, started_by, started_at,
 		       monitor_start_point_seq, monitor_point_watermark, current_monitor_projection,
 		       input_hash, input_version, processed_input_version, final_input_version
-		FROM system.episodes WHERE episode_id=$1 FOR UPDATE`, episodeID)
+		FROM alertflow_system.episodes WHERE episode_id=? FOR UPDATE`, episodeID)
 	ep, err := scanEpisode(row)
 	if err == sql.ErrNoRows {
 		return nil, errCode("EPISODE_NOT_FOUND", "episode not found", 404)
@@ -541,17 +543,17 @@ func scanEpisode(row rowScanner) (*episodeRow, error) {
 
 func insertEpisode(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, startedBy string, now time.Time) (*episodeRow, error) {
 	var maxSeq sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(point_seq) FROM system.service_monitor_points WHERE service_id=$1`, serviceID).Scan(&maxSeq); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(point_seq) FROM alertflow_system.service_monitor_points WHERE service_id=?`, serviceID).Scan(&maxSeq); err != nil {
 		return nil, err
 	}
 	id := uuid.New()
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO system.episodes
+		INSERT INTO alertflow_system.episodes
 		(episode_id, service_id, status, resolution_pending, started_by, started_at,
 		 monitor_start_point_seq, current_monitor_projection, input_hash, input_version,
 		 processed_input_version, created_at, updated_at)
-		VALUES ($1,$2,'ACTIVE',FALSE,$3,$4,$5,'[]','',0,0,$4,$4)`,
-		id, serviceID, startedBy, now, maxSeq)
+		VALUES (?,?,'ACTIVE',FALSE,?,?,?,'[]','',0,0,?,?)`,
+		id, serviceID, startedBy, now, maxSeq, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -561,12 +563,12 @@ func insertEpisode(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, started
 func loadProjection(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID) ([]MonitorField, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT t.target_key, t.target_type, st.status, COALESCE((
-			SELECT p.diagnostic_fields FROM system.service_monitor_points p
+			SELECT p.diagnostic_fields FROM alertflow_system.service_monitor_points p
 			WHERE p.target_id=t.target_id ORDER BY p.point_seq DESC LIMIT 1
-		), '{}'::jsonb)
-		FROM system.service_monitor_targets t
-		JOIN system.service_monitor_target_states st ON st.target_id=t.target_id
-		WHERE t.service_id=$1 AND t.enabled AND t.is_required AND t.deleted_at IS NULL
+		), JSON_OBJECT())
+		FROM alertflow_system.service_monitor_targets t
+		JOIN alertflow_system.service_monitor_target_states st ON st.target_id=t.target_id
+		WHERE t.service_id=? AND t.enabled AND t.is_required AND t.deleted_at IS NULL
 		ORDER BY t.target_key`, serviceID)
 	if err != nil {
 		return nil, err
@@ -599,7 +601,7 @@ func loadProjection(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID) ([]Mon
 func loadAppCanon(ctx context.Context, tx *sql.Tx, episodeID uuid.UUID) ([]AppCanon, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT event_kind, COALESCE(health_status,''), payload
-		FROM system.episode_app_events WHERE episode_id=$1 ORDER BY event_seq`, episodeID)
+		FROM alertflow_system.episode_app_events WHERE episode_id=? ORDER BY event_seq`, episodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -630,10 +632,10 @@ func (s *Store) syncEpisode(ctx context.Context, tx *sql.Tx, ep *episodeRow, tri
 		return err
 	}
 	var pointWM, eventWM sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(point_seq) FROM system.service_monitor_points WHERE service_id=$1`, ep.ServiceID).Scan(&pointWM); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(point_seq) FROM alertflow_system.service_monitor_points WHERE service_id=?`, ep.ServiceID).Scan(&pointWM); err != nil {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(event_seq) FROM system.episode_app_events WHERE episode_id=$1`, ep.ID).Scan(&eventWM); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(event_seq) FROM alertflow_system.episode_app_events WHERE episode_id=?`, ep.ID).Scan(&eventWM); err != nil {
 		return err
 	}
 	if hash != ep.InputHash {
@@ -655,11 +657,11 @@ func (s *Store) syncEpisode(ctx context.Context, tx *sql.Tx, ep *episodeRow, tri
 			triggers = []string{"INITIAL"}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO system.episode_input_versions
+			INSERT INTO alertflow_system.episode_input_versions
 			(episode_id, input_version, input_hash, monitor_projection, monitor_point_watermark,
 			app_event_watermark, trigger_sources, changed_refs, queue_status, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'PENDING',$9)`,
-			ep.ID, ep.InputVersion, hash, projJSON, ep.MonitorWatermark, eventWM, triggers, refJSON, now); err != nil {
+			VALUES (?,?,?,?,?,?,?,?,'PENDING',?)`,
+			ep.ID, ep.InputVersion, hash, projJSON, ep.MonitorWatermark, eventWM, string(jsonStringList(triggers)), string(refJSON), now); err != nil {
 			return err
 		}
 	}
@@ -673,16 +675,15 @@ func (s *Store) syncEpisode(ctx context.Context, tx *sql.Tx, ep *episodeRow, tri
 	}
 	projJSON, _ := json.Marshal(ep.Projection)
 	_, err = tx.ExecContext(ctx, `
-		UPDATE system.episodes
-		SET resolution_pending=$2, current_monitor_projection=$3, input_hash=$4, input_version=$5,
-		    monitor_point_watermark=$6, final_input_version=$7,
-		    resolution_pending_at=CASE
-		        WHEN $2 AND NOT resolution_pending THEN $8
-		        WHEN NOT $2 THEN NULL
+		UPDATE alertflow_system.episodes
+		SET resolution_pending_at=CASE
+		        WHEN ? AND NOT resolution_pending THEN ?
+		        WHEN NOT ? THEN NULL
 		        ELSE resolution_pending_at END,
-		    updated_at=$8
-		WHERE episode_id=$1`,
-		ep.ID, ep.ResolutionPending, projJSON, ep.InputHash, ep.InputVersion, ep.MonitorWatermark, final, now)
+		    resolution_pending=?, current_monitor_projection=?, input_hash=?, input_version=?,
+		    monitor_point_watermark=?, final_input_version=?, updated_at=?
+		WHERE episode_id=?`,
+		ep.ResolutionPending, now, ep.ResolutionPending, ep.ResolutionPending, projJSON, ep.InputHash, ep.InputVersion, ep.MonitorWatermark, final, now, ep.ID)
 	if err != nil {
 		return err
 	}

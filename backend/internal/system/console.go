@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -33,10 +32,9 @@ type ServiceFilter struct {
 	Offset int
 }
 
-// likeFuzzy 把关键字转成 ILIKE 模式串，转义 LIKE 元字符 % 和 _；
-// 反斜杠一并转义（PostgreSQL 的 LIKE 默认转义符即反斜杠）。
+// The explicit escape character keeps %, _ and ! literal in search strings.
 func likeFuzzy(q string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	r := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 	return "%" + r.Replace(q) + "%"
 }
 
@@ -59,18 +57,19 @@ func (s *Store) ListServices(ctx context.Context, f ServiceFilter) ([]ServiceSum
 	where := "s.deleted_at IS NULL"
 	if f.Status != "" {
 		args = append(args, f.Status)
-		where += fmt.Sprintf(" AND m.status=$%d", len(args))
+		where += " AND m.status=?"
 	}
 	// q 对名称与 service_key 做不区分大小写的模糊匹配。
 	if q := strings.TrimSpace(f.Q); q != "" {
-		args = append(args, likeFuzzy(q))
-		where += fmt.Sprintf(" AND (s.name ILIKE $%d OR s.service_key ILIKE $%d)", len(args), len(args))
+		pattern := likeFuzzy(q)
+		args = append(args, pattern, pattern)
+		where += " AND (s.name COLLATE utf8mb4_0900_as_ci LIKE ? ESCAPE '!' OR s.service_key COLLATE utf8mb4_0900_as_ci LIKE ? ESCAPE '!')"
 	}
 	var total int
 	if err := s.DB.QueryRowContext(ctx, `
 		SELECT count(*)
-		FROM system.services s
-		JOIN system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
+		FROM alertflow_system.services s
+		JOIN alertflow_system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
 		WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
@@ -79,29 +78,29 @@ func (s *Store) ListServices(ctx context.Context, f ServiceFilter) ([]ServiceSum
 		SELECT s.service_id, s.service_key, s.name, COALESCE(s.description,''), s.enabled,
 		       m.status, a.status,
 		       COALESCE(tc.target_count,0), lc.last_check_at, ep.episode_id
-		FROM system.services s
-		JOIN system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
-		JOIN system.service_source_states a ON a.service_id=s.service_id AND a.source='APP'
+		FROM alertflow_system.services s
+		JOIN alertflow_system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
+		JOIN alertflow_system.service_source_states a ON a.service_id=s.service_id AND a.source='APP'
 		LEFT JOIN LATERAL (
 		    SELECT count(*) AS target_count
-		    FROM system.service_monitor_targets t
+		    FROM alertflow_system.service_monitor_targets t
 		    WHERE t.service_id=s.service_id AND t.deleted_at IS NULL
 		) tc ON TRUE
 		LEFT JOIN LATERAL (
 		    SELECT max(st.last_check_at) AS last_check_at
-		    FROM system.service_monitor_targets t
-		    JOIN system.service_monitor_target_states st ON st.target_id=t.target_id
+		    FROM alertflow_system.service_monitor_targets t
+		    JOIN alertflow_system.service_monitor_target_states st ON st.target_id=t.target_id
 		    WHERE t.service_id=s.service_id AND t.deleted_at IS NULL
 		) lc ON TRUE
 		LEFT JOIN LATERAL (
 		    SELECT e.episode_id
-		    FROM system.episodes e
+		    FROM alertflow_system.episodes e
 		    WHERE e.service_id=s.service_id AND e.status='ACTIVE'
 		    ORDER BY e.started_at DESC LIMIT 1
 		) ep ON TRUE
 		WHERE `+where+`
 		ORDER BY s.service_key, s.service_id
-		LIMIT $`+fmt.Sprint(len(args)+1)+` OFFSET $`+fmt.Sprint(len(args)+2), listArgs...)
+		LIMIT ? OFFSET ?`, listArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -131,9 +130,9 @@ func (s *Store) SoftDeleteService(ctx context.Context, id uuid.UUID) error {
 	now := s.now()
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
-			UPDATE system.services
-			SET deleted_at=$2, enabled=FALSE, updated_at=$2
-			WHERE service_id=$1 AND deleted_at IS NULL`, id, now)
+			UPDATE alertflow_system.services
+			SET deleted_at=?, enabled=FALSE, updated_at=?
+			WHERE service_id=? AND deleted_at IS NULL`, now, now, id)
 		if err != nil {
 			return err
 		}
@@ -145,9 +144,9 @@ func (s *Store) SoftDeleteService(ctx context.Context, id uuid.UUID) error {
 			return errCode("SERVICE_NOT_FOUND", "service not found", 404)
 		}
 		_, err = tx.ExecContext(ctx, `
-			UPDATE system.service_monitor_targets
-			SET enabled=FALSE, updated_at=$2
-			WHERE service_id=$1 AND deleted_at IS NULL`, id, now)
+			UPDATE alertflow_system.service_monitor_targets
+			SET enabled=FALSE, updated_at=?
+			WHERE service_id=? AND deleted_at IS NULL`, now, id)
 		return err
 	})
 }
@@ -241,12 +240,11 @@ func (s *Store) UpdateTarget(ctx context.Context, targetID uuid.UUID, in PatchTa
 		}
 		now := s.now()
 		_, err = tx.ExecContext(ctx, `
-			UPDATE system.service_monitor_targets
-			SET target_name=$2, address=$3, config=$4, interval_ms=$5, timeout_ms=$6,
-			    failure_threshold=$7, recovery_threshold=$8, is_required=$9, enabled=$10, updated_at=$11
-			WHERE target_id=$1 AND deleted_at IS NULL`,
-			targetID, t.TargetName, t.Address, t.Config, t.IntervalMS, t.TimeoutMS,
-			t.FailureThreshold, t.RecoveryThreshold, reqValue(t.Required), reqValue(t.Enabled), now)
+			UPDATE alertflow_system.service_monitor_targets
+			SET target_name=?, address=?, config=?, interval_ms=?, timeout_ms=?,
+			    failure_threshold=?, recovery_threshold=?, is_required=?, enabled=?, updated_at=?
+			WHERE target_id=? AND deleted_at IS NULL`,
+			t.TargetName, t.Address, t.Config, t.IntervalMS, t.TimeoutMS, t.FailureThreshold, t.RecoveryThreshold, reqValue(t.Required), reqValue(t.Enabled), now, targetID)
 		if err != nil {
 			return err
 		}
@@ -258,9 +256,9 @@ func (s *Store) UpdateTarget(ctx context.Context, targetID uuid.UUID, in PatchTa
 		}
 		if rebound || (!cur.Enabled && reqValue(t.Enabled)) {
 			// A different or newly resumed workload must earn its own health thresholds.
-			_, err = tx.ExecContext(ctx, `UPDATE system.service_monitor_target_states
-				SET status='UNKNOWN', consecutive_failures=0, consecutive_successes=0, updated_at=$2
-				WHERE target_id=$1`, targetID, now)
+			_, err = tx.ExecContext(ctx, `UPDATE alertflow_system.service_monitor_target_states
+				SET status='UNKNOWN', consecutive_failures=0, consecutive_successes=0, updated_at=?
+				WHERE target_id=?`, now, targetID)
 			if err != nil {
 				return err
 			}
@@ -291,8 +289,8 @@ func (s *Store) SoftDeleteTarget(ctx context.Context, targetID uuid.UUID) (uuid.
 			return err
 		}
 		serviceID = sid
-		if _, err := tx.ExecContext(ctx, `UPDATE system.service_monitor_targets
-			SET deleted_at=$2, enabled=FALSE, updated_at=$2 WHERE target_id=$1`, targetID, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE alertflow_system.service_monitor_targets
+			SET deleted_at=?, enabled=FALSE, updated_at=? WHERE target_id=?`, now, now, targetID); err != nil {
 			return err
 		}
 		return reconcileMonitorTargets(ctx, tx, serviceID, now)
@@ -305,9 +303,9 @@ func lockTarget(ctx context.Context, tx *sql.Tx, targetID uuid.UUID) (Target, uu
 	var t Target
 	var serviceID uuid.UUID
 	// Match the lock order of sampling, manifest synchronization and task completion.
-	err := tx.QueryRowContext(ctx, `SELECT s.service_id FROM system.services s
-		JOIN system.service_monitor_targets t ON t.service_id=s.service_id
-		WHERE t.target_id=$1 AND t.deleted_at IS NULL AND s.deleted_at IS NULL
+	err := tx.QueryRowContext(ctx, `SELECT s.service_id FROM alertflow_system.services s
+		JOIN alertflow_system.service_monitor_targets t ON t.service_id=s.service_id
+		WHERE t.target_id=? AND t.deleted_at IS NULL AND s.deleted_at IS NULL
 		FOR UPDATE OF s`, targetID).Scan(&serviceID)
 	if err == sql.ErrNoRows {
 		return Target{}, uuid.Nil, errCode("TARGET_NOT_FOUND", "target not found", 404)
@@ -319,9 +317,9 @@ func lockTarget(ctx context.Context, tx *sql.Tx, targetID uuid.UUID) (Target, uu
 		SELECT t.service_id, t.target_key, t.target_name, t.target_type, t.address, t.config,
 		       t.interval_ms, t.timeout_ms, t.failure_threshold, t.recovery_threshold,
 		       t.is_required, t.enabled
-		FROM system.service_monitor_targets t
-		JOIN system.services s ON s.service_id=t.service_id
-		WHERE t.target_id=$1 AND t.deleted_at IS NULL AND s.deleted_at IS NULL
+		FROM alertflow_system.service_monitor_targets t
+		JOIN alertflow_system.services s ON s.service_id=t.service_id
+		WHERE t.target_id=? AND t.deleted_at IS NULL AND s.deleted_at IS NULL
 		FOR UPDATE OF t`, targetID).Scan(
 		&serviceID, &t.TargetKey, &t.TargetName, &t.TargetType, &t.Address, &t.Config,
 		&t.IntervalMS, &t.TimeoutMS, &t.FailureThreshold, &t.RecoveryThreshold, &t.Required, &t.Enabled)
@@ -344,10 +342,10 @@ func (s *Store) getTarget(ctx context.Context, targetID uuid.UUID) (Target, erro
 		       t.interval_ms, t.timeout_ms, t.failure_threshold, t.recovery_threshold,
 		       t.is_required, t.enabled, st.status, st.consecutive_failures, st.consecutive_successes,
 		       st.last_check_at
-		FROM system.service_monitor_targets t
-		JOIN system.services s ON s.service_id=t.service_id
-		JOIN system.service_monitor_target_states st ON st.target_id=t.target_id
-		WHERE t.target_id=$1 AND t.deleted_at IS NULL AND s.deleted_at IS NULL`, targetID).Scan(
+		FROM alertflow_system.service_monitor_targets t
+		JOIN alertflow_system.services s ON s.service_id=t.service_id
+		JOIN alertflow_system.service_monitor_target_states st ON st.target_id=t.target_id
+		WHERE t.target_id=? AND t.deleted_at IS NULL AND s.deleted_at IS NULL`, targetID).Scan(
 		&t.TargetID, &t.TargetKey, &t.TargetName, &t.TargetType, &t.Address, &t.Config,
 		&t.IntervalMS, &t.TimeoutMS, &t.FailureThreshold, &t.RecoveryThreshold,
 		&t.Required, &t.Enabled, &t.Status, &t.ConsecutiveFailures, &t.ConsecutiveSuccesses, &lastCheck)
@@ -411,23 +409,23 @@ func (s *Store) ListEpisodes(ctx context.Context, f EpisodeFilter) ([]EpisodeSum
 	where := "TRUE"
 	if f.Status != "" {
 		args = append(args, f.Status)
-		where += fmt.Sprintf(" AND e.status=$%d", len(args))
+		where += " AND e.status=?"
 	}
 	if f.ServiceID != nil {
 		args = append(args, *f.ServiceID)
-		where += fmt.Sprintf(" AND e.service_id=$%d", len(args))
+		where += " AND e.service_id=?"
 	}
 	if f.From != nil {
 		args = append(args, *f.From)
-		where += fmt.Sprintf(" AND e.started_at >= $%d", len(args))
+		where += " AND e.started_at >= ?"
 	}
 	if f.To != nil {
 		args = append(args, *f.To)
-		where += fmt.Sprintf(" AND e.started_at < $%d", len(args))
+		where += " AND e.started_at < ?"
 	}
 	var total int
 	if err := s.DB.QueryRowContext(ctx,
-		`SELECT count(*) FROM system.episodes e WHERE `+where, args...).Scan(&total); err != nil {
+		`SELECT count(*) FROM alertflow_system.episodes e WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	listArgs := append(append([]any{}, args...), limit, f.Offset)
@@ -435,16 +433,16 @@ func (s *Store) ListEpisodes(ctx context.Context, f EpisodeFilter) ([]EpisodeSum
 		SELECT e.episode_id, e.service_id, sv.name, e.status, e.resolution_pending, e.started_by,
 		       e.started_at, e.resolved_at, e.archived_at, e.input_version, e.processed_input_version,
 		       COALESCE(t.status,''), COALESCE(t.task_type,''),
-		       EXISTS (SELECT 1 FROM cognitive.episode_artifacts a
+		       EXISTS (SELECT 1 FROM alertflow_cognitive.episode_artifacts a
 		               WHERE a.episode_id=e.episode_id AND a.artifact_type='DIAGNOSIS_REPORT'),
 		       e.updated_at
-		FROM system.episodes e
-		JOIN system.services sv ON sv.service_id=e.service_id
-		LEFT JOIN system.agent_tasks t ON t.episode_id=e.episode_id
+		FROM alertflow_system.episodes e
+		JOIN alertflow_system.services sv ON sv.service_id=e.service_id
+		LEFT JOIN alertflow_system.agent_tasks t ON t.episode_id=e.episode_id
 		  AND t.status IN ('PENDING','DISPATCHED','RUNNING','RETRY_WAIT')
 		WHERE `+where+`
 		ORDER BY e.started_at DESC, e.episode_id DESC
-		LIMIT $`+fmt.Sprint(len(args)+1)+` OFFSET $`+fmt.Sprint(len(args)+2), listArgs...)
+		LIMIT ? OFFSET ?`, listArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -514,12 +512,12 @@ func (s *Store) Dashboard(ctx context.Context) (DashboardSummary, error) {
 	out.GeneratedAt = now
 	err := s.DB.QueryRowContext(ctx, `
 		SELECT count(*),
-		       count(*) FILTER (WHERE m.status='NORMAL'),
-		       count(*) FILTER (WHERE m.status='ABNORMAL'),
-		       count(*) FILTER (WHERE m.status='UNKNOWN'),
-		       count(*) FILTER (WHERE NOT s.enabled)
-		FROM system.services s
-		JOIN system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
+		       COUNT(CASE WHEN m.status='NORMAL' THEN 1 END),
+		       COUNT(CASE WHEN m.status='ABNORMAL' THEN 1 END),
+		       COUNT(CASE WHEN m.status='UNKNOWN' THEN 1 END),
+		       COUNT(CASE WHEN NOT s.enabled THEN 1 END)
+		FROM alertflow_system.services s
+		JOIN alertflow_system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
 		WHERE s.deleted_at IS NULL`).Scan(
 		&out.Services.Total, &out.Services.Normal, &out.Services.Abnormal,
 		&out.Services.Unknown, &out.Services.Disabled)
@@ -528,22 +526,22 @@ func (s *Store) Dashboard(ctx context.Context) (DashboardSummary, error) {
 	}
 	err = s.DB.QueryRowContext(ctx, `
 		SELECT count(*),
-		       count(*) FILTER (WHERE st.status='NORMAL'),
-		       count(*) FILTER (WHERE st.status='ABNORMAL'),
-		       count(*) FILTER (WHERE st.status='UNKNOWN')
-		FROM system.service_monitor_targets t
-		JOIN system.services s ON s.service_id=t.service_id
-		JOIN system.service_monitor_target_states st ON st.target_id=t.target_id
+		       COUNT(CASE WHEN st.status='NORMAL' THEN 1 END),
+		       COUNT(CASE WHEN st.status='ABNORMAL' THEN 1 END),
+		       COUNT(CASE WHEN st.status='UNKNOWN' THEN 1 END)
+		FROM alertflow_system.service_monitor_targets t
+		JOIN alertflow_system.services s ON s.service_id=t.service_id
+		JOIN alertflow_system.service_monitor_target_states st ON st.target_id=t.target_id
 		WHERE t.deleted_at IS NULL AND s.deleted_at IS NULL`).Scan(
 		&out.Targets.Total, &out.Targets.Normal, &out.Targets.Abnormal, &out.Targets.Unknown)
 	if err != nil {
 		return DashboardSummary{}, err
 	}
 	err = s.DB.QueryRowContext(ctx, `
-		SELECT count(*) FILTER (WHERE status='ACTIVE'),
-		       count(*) FILTER (WHERE status='RESOLVED'),
-		       count(*) FILTER (WHERE status='ARCHIVED')
-		FROM system.episodes`).Scan(
+		SELECT COUNT(CASE WHEN status='ACTIVE' THEN 1 END),
+		       COUNT(CASE WHEN status='RESOLVED' THEN 1 END),
+		       COUNT(CASE WHEN status='ARCHIVED' THEN 1 END)
+		FROM alertflow_system.episodes`).Scan(
 		&out.Episodes.Active, &out.Episodes.Resolved, &out.Episodes.Archived)
 	if err != nil {
 		return DashboardSummary{}, err
@@ -570,11 +568,11 @@ func (s *Store) monitorTrend(ctx context.Context, now time.Time) ([]TrendBucket,
 	end := now.Truncate(bucket).Add(bucket)
 	start := end.Add(-6 * bucket)
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT to_timestamp(floor(extract(epoch FROM observed_at)/300)*300) AS bucket_start,
-		       count(*) FILTER (WHERE check_status IN ('NORMAL','SUCCESS')),
-		       count(*) FILTER (WHERE check_status NOT IN ('NORMAL','SUCCESS'))
-		FROM system.service_monitor_points
-		WHERE observed_at >= $1 AND observed_at < $2
+		SELECT FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(observed_at)/300)*300) AS bucket_start,
+		       COUNT(CASE WHEN check_status IN ('NORMAL','SUCCESS') THEN 1 END),
+		       COUNT(CASE WHEN check_status NOT IN ('NORMAL','SUCCESS') THEN 1 END)
+		FROM alertflow_system.service_monitor_points
+		WHERE observed_at >= ? AND observed_at < ?
 		GROUP BY 1 ORDER BY 1`, start, end)
 	if err != nil {
 		return nil, err

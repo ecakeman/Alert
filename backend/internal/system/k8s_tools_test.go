@@ -39,14 +39,14 @@ func TestKubernetesToolsBoundToCurrentRunningDiagnosis(t *testing.T) {
 			t.Fatalf("foreign/stale scope authorized: %+v %v", tc, err)
 		}
 	}
-	if _, err := s.DB.Exec(`UPDATE system.service_monitor_targets SET enabled=FALSE WHERE target_id=$1`, view.Targets[1].TargetID); err != nil {
+	if _, err := s.DB.Exec(`UPDATE alertflow_system.service_monitor_targets SET enabled=FALSE WHERE target_id=?`, view.Targets[1].TargetID); err != nil {
 		t.Fatal(err)
 	}
 	targets, err = s.DiagnosisKubernetesTargets(ctx, task, ep.EpisodeID, 1, 1)
 	if err != nil || len(targets) != 1 {
 		t.Fatalf("disabled target visible: %+v %v", targets, err)
 	}
-	if _, err := s.DB.Exec(`UPDATE system.agent_tasks SET lease_until=NOW()-INTERVAL '1 second' WHERE task_id=$1`, task); err != nil {
+	if _, err := s.DB.Exec(`UPDATE alertflow_system.agent_tasks SET lease_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE task_id=?`, task); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.DiagnosisKubernetesTargets(ctx, task, ep.EpisodeID, 1, 1); !IsCode(err, "TASK_NOT_VISIBLE") {

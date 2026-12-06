@@ -290,7 +290,16 @@ async def run_diagnosis(model, gateway, task: dict, checkpointer=None) -> dict:
         "mcp_tools": task.get("mcp_tools") or [],
         "mcp_error": task.get("mcp_error") or "",
     }
-    return await app.ainvoke(state, config={"configurable": {"thread_id": task["thread_id"]}})
+    config = {"configurable": {"thread_id": task["thread_id"]}}
+    if checkpointer is None:
+        return await app.ainvoke(state, config=config)
+    # A thread spans many tasks for the same episode. Resume only this execution's unfinished graph.
+    saved = await app.aget_state(config)
+    previous = saved.values or {}
+    if (saved.next and previous.get("task_id") == task["task_id"]
+            and previous.get("execution_generation") == task["execution_generation"]):
+        state = None
+    return await app.ainvoke(state, config=config, durability="sync")
 
 
 async def run_archive(model, gateway, task: dict) -> str:

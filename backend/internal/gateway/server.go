@@ -59,10 +59,10 @@ func (s *SystemServer) archiveInput(ctx context.Context, taskID, episodeID uuid.
 	var final sql.NullInt64
 	err := s.Store.DB.QueryRowContext(ctx, `
 		SELECT e.service_id, sv.name, e.started_at, e.final_input_version
-		FROM system.agent_tasks t
-		JOIN system.episodes e ON e.episode_id=t.episode_id
-		JOIN system.services sv ON sv.service_id=e.service_id
-		WHERE t.task_id=$1 AND t.episode_id=$2 AND t.execution_generation=$3 AND t.task_type='ARCHIVE'`,
+		FROM alertflow_system.agent_tasks t
+		JOIN alertflow_system.episodes e ON e.episode_id=t.episode_id
+		JOIN alertflow_system.services sv ON sv.service_id=e.service_id
+		WHERE t.task_id=? AND t.episode_id=? AND t.execution_generation=? AND t.task_type='ARCHIVE'`,
 		taskID, episodeID, generation).Scan(&serviceID, &name, &started, &final)
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, "archive task is not visible")
@@ -134,6 +134,7 @@ func (s *SystemServer) RegisterFaultDocument(ctx context.Context, req *agentv1.R
 	ok, message, err := s.Store.RegisterFaultDocument(ctx, system.RegisterFaultDocumentInput{
 		TaskID: mustID(req.GetTaskId()), EpisodeID: mustID(req.GetEpisodeId()),
 		Generation: req.GetExecutionGeneration(), FDID: req.GetFdId(), ContentHash: req.GetContentHash(),
+		IndexRevision: req.GetIndexRevision(),
 	})
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())

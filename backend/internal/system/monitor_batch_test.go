@@ -52,10 +52,10 @@ func TestMonitorBatchValidatesBeforeWriting(t *testing.T) {
 		})
 	}
 	var points, episodes int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.service_monitor_points WHERE service_id=$1`, view.ServiceID).Scan(&points); err != nil {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.service_monitor_points WHERE service_id=?`, view.ServiceID).Scan(&points); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.episodes WHERE service_id=$1`, view.ServiceID).Scan(&episodes); err != nil {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.episodes WHERE service_id=?`, view.ServiceID).Scan(&episodes); err != nil {
 		t.Fatal(err)
 	}
 	if points != 0 || episodes != 0 {
@@ -77,7 +77,7 @@ func TestMonitorBatchRollsBackEarlierSamplesOnTargetError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.errorCode == "TARGET_DISABLED" {
-				if _, err := s.DB.Exec(`UPDATE system.service_monitor_targets SET enabled=FALSE WHERE target_id=$1`, tc.targetID); err != nil {
+				if _, err := s.DB.Exec(`UPDATE alertflow_system.service_monitor_targets SET enabled=FALSE WHERE target_id=?`, tc.targetID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -90,10 +90,10 @@ func TestMonitorBatchRollsBackEarlierSamplesOnTargetError(t *testing.T) {
 			}
 			var points, failures int
 			var state string
-			if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.service_monitor_points WHERE service_id=$1`, view.ServiceID).Scan(&points); err != nil {
+			if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.service_monitor_points WHERE service_id=?`, view.ServiceID).Scan(&points); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.DB.QueryRow(`SELECT status, consecutive_failures FROM system.service_monitor_target_states WHERE target_id=$1`, view.Targets[0].TargetID).Scan(&state, &failures); err != nil {
+			if err := s.DB.QueryRow(`SELECT status, consecutive_failures FROM alertflow_system.service_monitor_target_states WHERE target_id=?`, view.Targets[0].TargetID).Scan(&state, &failures); err != nil {
 				t.Fatal(err)
 			}
 			if points != 0 || failures != 0 || state != StatusUnknown {
@@ -125,18 +125,18 @@ func TestMonitorBatchCreatesOneInputVersionAndKeepsAllEvidenceVisible(t *testing
 	}
 	var refsRaw []byte
 	var startSeq, watermark int64
-	if err := s.DB.QueryRow(`SELECT changed_refs, monitor_point_watermark FROM system.episode_input_versions WHERE episode_id=$1 AND input_version=1`, opened.EpisodeID).Scan(&refsRaw, &watermark); err != nil {
+	if err := s.DB.QueryRow(`SELECT changed_refs, monitor_point_watermark FROM alertflow_system.episode_input_versions WHERE episode_id=? AND input_version=1`, opened.EpisodeID).Scan(&refsRaw, &watermark); err != nil {
 		t.Fatal(err)
 	}
 	var refs changedRefs
 	if err := json.Unmarshal(refsRaw, &refs); err != nil || len(refs.MonitorPointIDs) != 2 {
 		t.Fatalf("refs=%s err=%v", refsRaw, err)
 	}
-	if err := s.DB.QueryRow(`SELECT monitor_start_point_seq FROM system.episodes WHERE episode_id=$1`, opened.EpisodeID).Scan(&startSeq); err != nil {
+	if err := s.DB.QueryRow(`SELECT monitor_start_point_seq FROM alertflow_system.episodes WHERE episode_id=?`, opened.EpisodeID).Scan(&startSeq); err != nil {
 		t.Fatal(err)
 	}
 	var visible int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.service_monitor_points WHERE point_id::text=ANY($1) AND point_seq >= $2 AND point_seq <= $3`, refs.MonitorPointIDs, startSeq, watermark).Scan(&visible); err != nil || visible != 2 {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.service_monitor_points WHERE point_id IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin PATH '$')) AS j) AND point_seq >= ? AND point_seq <= ?`, string(jsonStringList(refs.MonitorPointIDs)), startSeq, watermark).Scan(&visible); err != nil || visible != 2 {
 		t.Fatalf("first batch visibility=%d start=%d watermark=%d err=%v", visible, startSeq, watermark, err)
 	}
 	ep, err := s.GetEpisode(ctx, opened.EpisodeID)
@@ -190,7 +190,7 @@ func TestMonitorBatchSwappedFailuresDoNotCreateAnIntermediateRecovery(t *testing
 		t.Fatalf("false recovery: %+v err=%v", after, err)
 	}
 	var archiveTasks int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.agent_tasks WHERE episode_id=$1 AND task_type='ARCHIVE'`, before.EpisodeID).Scan(&archiveTasks); err != nil || archiveTasks != 0 {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.agent_tasks WHERE episode_id=? AND task_type='ARCHIVE'`, before.EpisodeID).Scan(&archiveTasks); err != nil || archiveTasks != 0 {
 		t.Fatalf("archive tasks=%d err=%v", archiveTasks, err)
 	}
 
@@ -221,7 +221,7 @@ func TestMonitorBatchSwappedFailuresDoNotCreateAnIntermediateRecovery(t *testing
 			t.Fatalf("expected remaining diagnosis: %+v", current)
 		}
 		var to, generation int64
-		if err := s.DB.QueryRow(`SELECT input_version_to, execution_generation FROM system.agent_tasks WHERE task_id=$1`, *current.ActiveTaskID).Scan(&to, &generation); err != nil {
+		if err := s.DB.QueryRow(`SELECT input_version_to, execution_generation FROM alertflow_system.agent_tasks WHERE task_id=?`, *current.ActiveTaskID).Scan(&to, &generation); err != nil {
 			t.Fatal(err)
 		}
 		ack, err := s.CompleteTask(ctx, CompleteInput{
@@ -256,7 +256,7 @@ func TestMonitorBatchRecoveryStillRequiresAnExplicitApplicationNormal(t *testing
 	}
 	var pending bool
 	var final sql.NullInt64
-	if err := s.DB.QueryRow(`SELECT resolution_pending, final_input_version FROM system.episodes WHERE episode_id=$1`, opened.EpisodeID).Scan(&pending, &final); err != nil {
+	if err := s.DB.QueryRow(`SELECT resolution_pending, final_input_version FROM alertflow_system.episodes WHERE episode_id=?`, opened.EpisodeID).Scan(&pending, &final); err != nil {
 		t.Fatal(err)
 	}
 	if pending || final.Valid {

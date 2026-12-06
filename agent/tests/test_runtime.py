@@ -6,25 +6,14 @@ import grpc
 import httpx
 import pytest
 
-os.environ.setdefault("ALERTFLOW_DATABASE_URL", "postgres://alertflow:alertflow@127.0.0.1:55433/alertflow?sslmode=disable")
 os.environ.setdefault("ALERTFLOW_LLM_API_KEY", "")
 
 from alertflow_agent.artifacts import write_artifact
-from alertflow_agent.fd import connect
+from alertflow_agent.db import connect
 from alertflow_agent.gen.alertflow.agent.v1 import agent_pb2, agent_pb2_grpc
 from alertflow_agent.http_app import create_app
-from alertflow_agent.receipts import accept_task
+from alertflow_agent.receipts import accept_task, mark_finished, pending_completion
 from alertflow_agent.runtime import AgentRuntime, SystemClient
-
-
-@pytest.fixture
-async def clean():
-    conn = await connect()
-    async with conn.cursor() as cur:
-        await cur.execute("TRUNCATE cognitive.fault_documents, cognitive.episode_artifacts, cognitive.agent_task_receipts")
-    await conn.commit()
-    await conn.close()
-    yield
 
 
 def _task(episode=None, task_id=None):
@@ -84,9 +73,9 @@ async def test_full_queue_stays_recoverable(clean):
         assert third["message"] == "queued for recovery"
         conn = await connect()
         async with conn.cursor() as cur:
-            await cur.execute("SELECT status FROM cognitive.agent_task_receipts WHERE task_id=%s", (third_task["task_id"],))
+            await cur.execute("SELECT status FROM agent_task_receipts WHERE task_id=%s", (third_task["task_id"],))
             status = (await cur.fetchone())[0]
-        await conn.close()
+        conn.close()
         assert status == "ACCEPTED"
     finally:
         await runtime.shutdown(timeout=0.2)
@@ -98,13 +87,15 @@ async def test_recovery_requeues_accepted_receipt(clean):
 
     async def execute(task):
         seen.append(task["task_id"])
+        async with runtime.pool.acquire() as conn:
+            await mark_finished(conn, task['task_id'], task['execution_generation'], 'COMPLETED', {}, 'CONFIRMED')
 
     episode = str(uuid.uuid4())
     task = _task(episode)
     task["thread_id"] = f"diagnosis:{episode}"
     conn = await connect()
     await accept_task(conn, task)
-    await conn.close()
+    conn.close()
     runtime.execute = execute
     await runtime.start(serve_grpc=False, start_recovery=False)
     try:
@@ -115,6 +106,79 @@ async def test_recovery_requeues_accepted_receipt(clean):
         await runtime.recover_once()
         await asyncio.sleep(0.1)
         assert seen == []
+    finally:
+        await runtime.shutdown(timeout=1)
+
+
+@pytest.mark.parametrize('outcome', ['SUCCEEDED', 'RETRYABLE_FAILURE'])
+async def test_lost_completion_ack_retries_the_same_outcome(db, monkeypatch, outcome):
+    runtime = AgentRuntime(os.environ['ALERTFLOW_DATABASE_URL'], '127.0.0.1:1', max_concurrent=1)
+    task = _task()
+    runs, callbacks = [], []
+
+    async def run(client, task):
+        runs.append(task['task_id'])
+        if outcome == 'RETRYABLE_FAILURE':
+            raise RuntimeError('retry this task')
+        return {'outcome': 'SUCCEEDED', 'processed': 1}
+
+    async def complete(client, task, **result):
+        callbacks.append(result)
+        if len(callbacks) == 1:
+            raise ConnectionError('reply lost after Go committed')
+
+    monkeypatch.setattr(runtime, '_run_with_lease', run)
+    monkeypatch.setattr(SystemClient, 'complete', complete)
+    await runtime.start(serve_grpc=False, start_recovery=False)
+    try:
+        await runtime.submit(task)
+        await runtime.queue.join()
+        assert await pending_completion(db, task['task_id'], 1) == callbacks[0]
+        await runtime.recover_once()
+        await runtime.queue.join()
+        assert runs == [task['task_id']]
+        assert callbacks == [callbacks[0], callbacks[0]] and callbacks[0]['outcome'] == outcome
+        async with db.cursor() as cur:
+            await cur.execute('SELECT status,callback_state FROM agent_task_receipts WHERE task_id=%s', (task['task_id'],))
+            assert await cur.fetchone() == ('COMPLETED' if outcome == 'SUCCEEDED' else 'FAILED', 'CONFIRMED')
+    finally:
+        await runtime.shutdown(timeout=1)
+
+
+async def test_worker_retries_connection_failure_and_skips_rejected_lease(db, monkeypatch):
+    runtime = AgentRuntime(os.environ['ALERTFLOW_DATABASE_URL'], '127.0.0.1:1', max_concurrent=1)
+    task = _task()
+    attempts = 0
+    requests = []
+
+    async def unreliable_connect(dsn):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError('failed to connect to MySQL')
+        return await connect(dsn)
+
+    class Stub:
+        def __init__(self, channel):
+            pass
+
+        async def ReportTaskStarted(self, request, timeout):
+            requests.append(request.task_id)
+            return agent_pb2.TaskAck(accepted=False, message='stale execution generation')
+
+    monkeypatch.setattr('alertflow_agent.runtime.connect', unreliable_connect)
+    monkeypatch.setattr(agent_pb2_grpc, 'SystemGatewayServiceStub', Stub)
+    await runtime.start(serve_grpc=False, start_recovery=False)
+    try:
+        await runtime.submit(task)
+        await runtime.queue.join()
+        assert attempts == 1 and requests == []
+        await runtime.recover_once()
+        await runtime.queue.join()
+        assert attempts == 2 and requests == [task['task_id']]
+        async with db.cursor() as cur:
+            await cur.execute('SELECT status,callback_state FROM agent_task_receipts WHERE task_id=%s', (task['task_id'],))
+            assert await cur.fetchone() == ('FAILED', 'NOT_SENT')
     finally:
         await runtime.shutdown(timeout=1)
 
@@ -133,7 +197,7 @@ async def test_same_episode_is_serial_and_different_episodes_overlap(clean):
         finally:
             from alertflow_agent.receipts import advisory_unlock
             await advisory_unlock(conn, key)
-            await conn.close()
+            conn.close()
 
     async def runtime_lock(conn, thread_id):
         from alertflow_agent.receipts import advisory_lock
@@ -172,7 +236,7 @@ async def test_cancel_releases_advisory_lock(clean):
             await asyncio.Event().wait()
         finally:
             await advisory_unlock(conn, key)
-            await conn.close()
+            conn.close()
 
     runtime.execute = execute
     episode = str(uuid.uuid4())
@@ -185,7 +249,7 @@ async def test_cancel_releases_advisory_lock(clean):
         conn = await connect()
         from alertflow_agent.receipts import advisory_lock
         await asyncio.wait_for(advisory_lock(conn, f"diagnosis:{episode}"), timeout=1)
-        await conn.close()
+        conn.close()
     finally:
         await runtime.shutdown(timeout=0.2)
 
@@ -215,7 +279,8 @@ async def test_health_and_grpc_roundtrip(clean):
         runtime.closing = False
 
         episode = str(uuid.uuid4())
-        await write_artifact(await _conn(), episode, "INVESTIGATION", "MARKDOWN", "body", None, str(uuid.uuid4()), 1, None)
+        async with runtime.pool.acquire() as conn:
+            await write_artifact(conn, episode, "INVESTIGATION", "MARKDOWN", "body", None, str(uuid.uuid4()), 1, None)
         channel = grpc.aio.insecure_channel(f"127.0.0.1:{runtime.bound_port}")
         stub = agent_pb2_grpc.AgentExecutionServiceStub(channel)
         submitted = await stub.SubmitTask(agent_pb2.SubmitTaskRequest(
@@ -240,10 +305,6 @@ async def test_health_and_grpc_roundtrip(clean):
         await channel.close()
     finally:
         await runtime.shutdown(timeout=1)
-
-
-async def _conn():
-    return await connect()
 
 
 class _Gateway(agent_pb2_grpc.SystemGatewayServiceServicer):

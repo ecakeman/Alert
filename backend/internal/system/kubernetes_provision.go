@@ -18,15 +18,16 @@ func (s *Store) SyncKubernetesTargets(ctx context.Context, file *KubernetesTarge
 	now := s.now()
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		// Two backend processes may start together, including on an empty database.
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(718039125)`); err != nil {
+		var lockID int
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM alertflow_system.manifest_lock WHERE id=1 FOR UPDATE`).Scan(&lockID); err != nil {
 			return err
 		}
 		activeIDs := []string{}
 		affected := make(map[uuid.UUID]bool)
 		// Include services removed from the file and serialize retirement with their app/diagnosis callbacks.
-		rows, err := tx.QueryContext(ctx, `SELECT s.service_id FROM system.services s
+		rows, err := tx.QueryContext(ctx, `SELECT s.service_id FROM alertflow_system.services s
 			WHERE s.deleted_at IS NULL AND EXISTS (
-			    SELECT 1 FROM system.service_monitor_targets t WHERE t.service_id=s.service_id AND t.file_managed AND t.deleted_at IS NULL)
+			    SELECT 1 FROM alertflow_system.service_monitor_targets t WHERE t.service_id=s.service_id AND t.file_managed AND t.deleted_at IS NULL)
 			ORDER BY s.service_id FOR UPDATE OF s`)
 		if err != nil {
 			return err
@@ -59,9 +60,9 @@ func (s *Store) SyncKubernetesTargets(ctx context.Context, file *KubernetesTarge
 		}
 		// Retire only rows this manifest created. Keep the IDs, points and episode history.
 		_, err = tx.ExecContext(ctx, `
-			UPDATE system.service_monitor_targets SET enabled=FALSE, deleted_at=$1, updated_at=$1
-			WHERE file_managed AND deleted_at IS NULL AND NOT (target_id::text = ANY($2::text[]))`,
-			now, activeIDs)
+			UPDATE alertflow_system.service_monitor_targets SET enabled=FALSE, deleted_at=?, updated_at=?
+			WHERE file_managed AND deleted_at IS NULL AND target_id NOT IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin PATH '$')) AS j)`,
+			now, now, string(jsonStringList(activeIDs)))
 		if err != nil {
 			return err
 		}
@@ -78,8 +79,8 @@ func ensureFileService(ctx context.Context, tx *sql.Tx, svc CreateServiceInput, 
 	var id uuid.UUID
 	var producer string
 	err := tx.QueryRowContext(ctx, `
-		SELECT service_id, authority_producer_id FROM system.services
-		WHERE service_key=$1 AND deleted_at IS NULL FOR UPDATE`, svc.ServiceKey).Scan(&id, &producer)
+		SELECT service_id, authority_producer_id FROM alertflow_system.services
+		WHERE service_key=? AND deleted_at IS NULL FOR UPDATE`, svc.ServiceKey).Scan(&id, &producer)
 	if err == sql.ErrNoRows {
 		id = uuid.New()
 		return id, insertService(ctx, tx, id, svc, now)
@@ -91,8 +92,8 @@ func ensureFileService(ctx context.Context, tx *sql.Tx, svc CreateServiceInput, 
 		return uuid.Nil, fmt.Errorf("authority_producer_id conflicts with the registered application")
 	}
 	// Never enable a paused service on restart or reset either source state.
-	_, err = tx.ExecContext(ctx, `UPDATE system.services SET name=$2, updated_at=$3 WHERE service_id=$1 AND name<>$2`,
-		id, svc.Name, now)
+	_, err = tx.ExecContext(ctx, `UPDATE alertflow_system.services SET name=?, updated_at=? WHERE service_id=? AND name<>?`,
+		svc.Name, now, id, svc.Name)
 	return id, err
 }
 
@@ -101,15 +102,15 @@ func ensureFileTarget(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, t Ta
 	var managed bool
 	var raw []byte
 	err := tx.QueryRowContext(ctx, `
-		SELECT target_id, file_managed, config FROM system.service_monitor_targets
-		WHERE service_id=$1 AND target_key=$2 AND deleted_at IS NULL FOR UPDATE`,
+		SELECT target_id, file_managed, config FROM alertflow_system.service_monitor_targets
+		WHERE service_id=? AND target_key=? AND deleted_at IS NULL FOR UPDATE`,
 		serviceID, t.TargetKey).Scan(&id, &managed, &raw)
 	if err == sql.ErrNoRows {
 		id, err = insertTarget(ctx, tx, serviceID, t, now)
 		if err != nil {
 			return uuid.Nil, err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE system.service_monitor_targets SET file_managed=TRUE WHERE target_id=$1`, id)
+		_, err = tx.ExecContext(ctx, `UPDATE alertflow_system.service_monitor_targets SET file_managed=TRUE WHERE target_id=?`, id)
 		return id, err
 	}
 	if err != nil {
@@ -131,11 +132,11 @@ func ensureFileTarget(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, t Ta
 			old.ResourceKind, old.ResourceName, old.Namespace)
 	}
 	_, err = tx.ExecContext(ctx, `
-		UPDATE system.service_monitor_targets
-		SET target_name=$2, interval_ms=$3, timeout_ms=$4, failure_threshold=$5,
-		    recovery_threshold=$6, is_required=$7, updated_at=$8
-		WHERE target_id=$1 AND (target_name,interval_ms,timeout_ms,failure_threshold,recovery_threshold,is_required)
-		 IS DISTINCT FROM ($2,$3,$4,$5,$6,$7)`,
-		id, t.TargetName, t.IntervalMS, t.TimeoutMS, t.FailureThreshold, t.RecoveryThreshold, reqValue(t.Required), now)
+		UPDATE alertflow_system.service_monitor_targets
+		SET target_name=?, interval_ms=?, timeout_ms=?, failure_threshold=?,
+		    recovery_threshold=?, is_required=?, updated_at=?
+		WHERE target_id=? AND NOT ((target_name,interval_ms,timeout_ms,failure_threshold,recovery_threshold,is_required)
+		 <=> (?,?,?,?,?,?))`,
+		t.TargetName, t.IntervalMS, t.TimeoutMS, t.FailureThreshold, t.RecoveryThreshold, reqValue(t.Required), now, id, t.TargetName, t.IntervalMS, t.TimeoutMS, t.FailureThreshold, t.RecoveryThreshold, reqValue(t.Required))
 	return id, err
 }

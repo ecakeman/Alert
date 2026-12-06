@@ -18,7 +18,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-// 接通 HTTP 路由、真实任务作用域和 PostgreSQL 生命周期；K8s 使用模拟客户端。
+// 接通 HTTP 路由、真实任务作用域和 MySQL 生命周期；K8s 使用模拟客户端。
 func TestKubernetesEvidenceDoesNotChangeHealthOrCloseDiagnosis(t *testing.T) {
 	api := testAPI(t)
 	ctx := context.Background()
@@ -38,7 +38,7 @@ func TestKubernetesEvidenceDoesNotChangeHealthOrCloseDiagnosis(t *testing.T) {
 	}
 	appEvent(system.StatusAbnormal)
 	var episodeID uuid.UUID
-	if err := api.Store.DB.QueryRow(`SELECT episode_id FROM system.episodes WHERE service_id=$1`, service.ServiceID).Scan(&episodeID); err != nil {
+	if err := api.Store.DB.QueryRow(`SELECT episode_id FROM alertflow_system.episodes WHERE service_id=?`, service.ServiceID).Scan(&episodeID); err != nil {
 		t.Fatal(err)
 	}
 	ep, err := api.Store.GetEpisode(ctx, episodeID)
@@ -71,7 +71,7 @@ func TestKubernetesEvidenceDoesNotChangeHealthOrCloseDiagnosis(t *testing.T) {
 		t.Fatalf("evidence changed business state: %+v %v", after, err)
 	}
 	var points int
-	if err := api.Store.DB.QueryRow(`SELECT COUNT(*) FROM system.service_monitor_points WHERE service_id=$1`, service.ServiceID).Scan(&points); err != nil || points != 0 {
+	if err := api.Store.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.service_monitor_points WHERE service_id=?`, service.ServiceID).Scan(&points); err != nil || points != 0 {
 		t.Fatalf("tool wrote samples: %d %v", points, err)
 	}
 	if ack, err := api.Store.CompleteTask(ctx, system.CompleteInput{TaskID: taskID, EpisodeID: episodeID, TaskType: system.TaskDiagnosis, Generation: 1, Outcome: "SUCCEEDED", ProcessedInputVersion: 1}); err != nil || !ack.Accepted {
@@ -116,7 +116,7 @@ func TestKubernetesEvidenceDoesNotChangeHealthOrCloseDiagnosis(t *testing.T) {
 			t.Fatalf("invalid closing state: %+v", current)
 		}
 		var version, generation int64
-		if err := api.Store.DB.QueryRow(`SELECT input_version_to,execution_generation FROM system.agent_tasks WHERE task_id=$1`, *current.ActiveTaskID).Scan(&version, &generation); err != nil {
+		if err := api.Store.DB.QueryRow(`SELECT input_version_to,execution_generation FROM alertflow_system.agent_tasks WHERE task_id=?`, *current.ActiveTaskID).Scan(&version, &generation); err != nil {
 			t.Fatal(err)
 		}
 		ack, err := api.Store.CompleteTask(ctx, system.CompleteInput{TaskID: *current.ActiveTaskID, EpisodeID: episodeID, TaskType: system.TaskDiagnosis, Generation: generation, Outcome: "SUCCEEDED", ProcessedInputVersion: version})

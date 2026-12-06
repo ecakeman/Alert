@@ -56,7 +56,7 @@ func New(db *sql.DB) *Store {
 func (s *Store) now() time.Time { return s.Now().UTC() }
 
 func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -185,16 +185,16 @@ func (s *Store) CreateService(ctx context.Context, in CreateServiceInput) (Servi
 
 func insertService(ctx context.Context, tx *sql.Tx, id uuid.UUID, in CreateServiceInput, now time.Time) error {
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO system.services
+		INSERT INTO alertflow_system.services
 		(service_id, service_key, name, description, enabled, monitor_aggregation_mode, authority_producer_id, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,TRUE,'ANY_REQUIRED',$5,$6,$6)`,
-		id, in.ServiceKey, in.Name, in.Description, in.AuthorityProducerID, now)
+		VALUES (?,?,?,?,TRUE,'ANY_REQUIRED',?,?,?)`,
+		id, in.ServiceKey, in.Name, in.Description, in.AuthorityProducerID, now, now)
 	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO system.service_source_states (service_id, source, status, updated_at)
-		VALUES ($1,'MONITOR','UNKNOWN',$2), ($1,'APP','UNKNOWN',$2)`, id, now)
+		INSERT INTO alertflow_system.service_source_states (service_id, source, status, updated_at)
+		VALUES (?,'MONITOR','UNKNOWN',?), (?,'APP','UNKNOWN',?)`, id, now, id, now)
 	return err
 }
 
@@ -256,19 +256,18 @@ func insertTarget(ctx context.Context, tx *sql.Tx, serviceID uuid.UUID, in Targe
 	}
 	tid := uuid.New()
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO system.service_monitor_targets
+		INSERT INTO alertflow_system.service_monitor_targets
 		(target_id, service_id, target_key, target_name, target_type, address, config, interval_ms, timeout_ms,
 		 failure_threshold, recovery_threshold, is_required, enabled, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)`,
-		tid, serviceID, t.TargetKey, t.TargetName, t.TargetType, t.Address, t.Config, t.IntervalMS, t.TimeoutMS,
-		t.FailureThreshold, t.RecoveryThreshold, required, enabled, now)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		tid, serviceID, t.TargetKey, t.TargetName, t.TargetType, t.Address, t.Config, t.IntervalMS, t.TimeoutMS, t.FailureThreshold, t.RecoveryThreshold, required, enabled, now, now)
 	if err != nil {
 		return uuid.Nil, err
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO system.service_monitor_target_states
+		INSERT INTO alertflow_system.service_monitor_target_states
 		(target_id, status, consecutive_failures, consecutive_successes, updated_at)
-		VALUES ($1,'UNKNOWN',0,0,$2)`, tid, now)
+		VALUES (?,'UNKNOWN',0,0,?)`, tid, now)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -281,10 +280,10 @@ func (s *Store) GetService(ctx context.Context, id uuid.UUID) (ServiceView, erro
 		SELECT s.service_id, s.service_key, s.name, COALESCE(s.description,''), s.enabled,
 		       s.monitor_aggregation_mode, s.authority_producer_id,
 		       m.status, a.status
-		FROM system.services s
-		JOIN system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
-		JOIN system.service_source_states a ON a.service_id=s.service_id AND a.source='APP'
-		WHERE s.service_id=$1 AND s.deleted_at IS NULL`, id).Scan(
+		FROM alertflow_system.services s
+		JOIN alertflow_system.service_source_states m ON m.service_id=s.service_id AND m.source='MONITOR'
+		JOIN alertflow_system.service_source_states a ON a.service_id=s.service_id AND a.source='APP'
+		WHERE s.service_id=? AND s.deleted_at IS NULL`, id).Scan(
 		&v.ServiceID, &v.ServiceKey, &v.Name, &v.Description, &v.Enabled, &v.AggregationMode,
 		&v.AuthorityProducerID, &v.MonitorStatus, &v.AppStatus)
 	if err == sql.ErrNoRows {
@@ -317,7 +316,7 @@ func (s *Store) GetTargets(ctx context.Context, serviceID uuid.UUID) ([]Target, 
 func (s *Store) requireService(ctx context.Context, serviceID uuid.UUID) error {
 	var got uuid.UUID
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT service_id FROM system.services WHERE service_id=$1 AND deleted_at IS NULL`, serviceID).Scan(&got)
+		`SELECT service_id FROM alertflow_system.services WHERE service_id=? AND deleted_at IS NULL`, serviceID).Scan(&got)
 	if err == sql.ErrNoRows {
 		return errCode("SERVICE_NOT_FOUND", "service not found", 404)
 	}
@@ -330,9 +329,9 @@ func (s *Store) listTargets(ctx context.Context, serviceID uuid.UUID) ([]Target,
 		       t.interval_ms, t.timeout_ms, t.failure_threshold, t.recovery_threshold,
 		       t.is_required, t.enabled, st.status, st.consecutive_failures, st.consecutive_successes,
 		       st.last_check_at
-		FROM system.service_monitor_targets t
-		JOIN system.service_monitor_target_states st ON st.target_id=t.target_id
-		WHERE t.service_id=$1 AND t.deleted_at IS NULL
+		FROM alertflow_system.service_monitor_targets t
+		JOIN alertflow_system.service_monitor_target_states st ON st.target_id=t.target_id
+		WHERE t.service_id=? AND t.deleted_at IS NULL
 		ORDER BY t.target_key`, serviceID)
 	if err != nil {
 		return nil, err
@@ -369,12 +368,12 @@ func (s *Store) PatchService(ctx context.Context, id uuid.UUID, in PatchServiceI
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
-			UPDATE system.services
-			SET name = COALESCE($2::varchar, name),
-			    description = COALESCE($3::text, description),
-			    enabled = COALESCE($4::boolean, enabled),
-			    updated_at = $5
-			WHERE service_id=$1`, id, in.Name, in.Description, in.Enabled, s.now())
+			UPDATE alertflow_system.services
+			SET name = COALESCE(?, name),
+			    description = COALESCE(?, description),
+			    enabled = COALESCE(?, enabled),
+			    updated_at = ?
+			WHERE service_id=?`, in.Name, in.Description, in.Enabled, s.now(), id)
 		return err
 	})
 	if err != nil {
@@ -386,9 +385,18 @@ func (s *Store) PatchService(ctx context.Context, id uuid.UUID, in PatchServiceI
 func lockService(ctx context.Context, tx *sql.Tx, id uuid.UUID) error {
 	var got uuid.UUID
 	err := tx.QueryRowContext(ctx,
-		`SELECT service_id FROM system.services WHERE service_id=$1 AND deleted_at IS NULL FOR UPDATE`, id).Scan(&got)
+		`SELECT service_id FROM alertflow_system.services WHERE service_id=? AND deleted_at IS NULL FOR UPDATE`, id).Scan(&got)
 	if err == sql.ErrNoRows {
 		return errCode("SERVICE_NOT_FOUND", "service not found", 404)
 	}
 	return err
+}
+
+// A nil list and an empty list both denote zero matching IDs in JSON_TABLE.
+func jsonStringList(values []string) []byte {
+	if values == nil {
+		return []byte("[]")
+	}
+	encoded, _ := json.Marshal(values)
+	return encoded
 }

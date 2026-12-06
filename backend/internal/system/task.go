@@ -36,8 +36,8 @@ func (s *Store) ensureDiagnosisTask(ctx context.Context, tx *sql.Tx, ep *episode
 	}
 	var maxV sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `
-		SELECT MAX(input_version) FROM system.episode_input_versions
-		WHERE episode_id=$1 AND queue_status='PENDING'`, ep.ID).Scan(&maxV); err != nil {
+		SELECT MAX(input_version) FROM alertflow_system.episode_input_versions
+		WHERE episode_id=? AND queue_status='PENDING'`, ep.ID).Scan(&maxV); err != nil {
 		return err
 	}
 	if !maxV.Valid || maxV.Int64 <= ep.ProcessedInputVersion {
@@ -47,8 +47,8 @@ func (s *Store) ensureDiagnosisTask(ctx context.Context, tx *sql.Tx, ep *episode
 	to := maxV.Int64
 	var cnt int
 	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM system.episode_input_versions
-		WHERE episode_id=$1 AND input_version BETWEEN $2 AND $3 AND queue_status='PENDING'`,
+		SELECT COUNT(*) FROM alertflow_system.episode_input_versions
+		WHERE episode_id=? AND input_version BETWEEN ? AND ? AND queue_status='PENDING'`,
 		ep.ID, from, to).Scan(&cnt); err != nil {
 		return err
 	}
@@ -73,9 +73,9 @@ func (s *Store) tryResolve(ctx context.Context, tx *sql.Tx, ep *episodeRow, moni
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE system.episodes
-		SET status='RESOLVED', resolution_pending=FALSE, resolved_at=$2, updated_at=$2
-		WHERE episode_id=$1 AND status='ACTIVE'`, ep.ID, now); err != nil {
+		UPDATE alertflow_system.episodes
+		SET status='RESOLVED', resolution_pending=FALSE, resolved_at=?, updated_at=?
+		WHERE episode_id=? AND status='ACTIVE'`, now, now, ep.ID); err != nil {
 		return err
 	}
 	ep.Status = EpisodeResolved
@@ -91,20 +91,20 @@ func (s *Store) insertTask(ctx context.Context, tx *sql.Tx, ep *episodeRow, task
 		toV = sql.NullInt64{Int64: to, Valid: true}
 	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO system.agent_tasks
+		INSERT INTO alertflow_system.agent_tasks
 		(task_id, episode_id, task_type, status, input_version_from, input_version_to, final_input_version,
 		 execution_generation, attempt_count, max_attempts, created_at, updated_at)
-		VALUES ($1,$2,$3,'PENDING',$4,$5,$6,$7,0,$8,$9,$9)`,
-		taskID, ep.ID, taskType, fromV, toV, final, generation, s.MaxAttempts, now)
+		VALUES (?,?,?,'PENDING',?,?,?,?,0,?,?,?)`,
+		taskID, ep.ID, taskType, fromV, toV, final, generation, s.MaxAttempts, now, now)
 	if err != nil {
 		return err
 	}
 	if taskType == TaskDiagnosis {
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE system.episode_input_versions
-			SET assigned_task_id=$2, queue_status='ASSIGNED'
-			WHERE episode_id=$1 AND input_version BETWEEN $3 AND $4 AND queue_status='PENDING'`,
-			ep.ID, taskID, from, to); err != nil {
+			UPDATE alertflow_system.episode_input_versions
+			SET assigned_task_id=?, queue_status='ASSIGNED'
+			WHERE episode_id=? AND input_version BETWEEN ? AND ? AND queue_status='PENDING'`,
+			taskID, ep.ID, from, to); err != nil {
 			return err
 		}
 	}
@@ -127,10 +127,10 @@ func insertOutbox(ctx context.Context, tx *sql.Tx, taskID, episodeID uuid.UUID, 
 	}
 	raw, _ := json.Marshal(payload)
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO system.outbox_events
+		INSERT INTO alertflow_system.outbox_events
 		(outbox_id, event_id, aggregate_type, aggregate_id, event_type, schema_version, payload, next_retry_at, created_at)
-		VALUES ($1,$2,'AGENT_TASK',$3,'AGENT_TASK_READY',1,$4,$5,$5)`,
-		uuid.New(), eventID, taskID, raw, now)
+		VALUES (?,?,'AGENT_TASK',?,'AGENT_TASK_READY',1,?,?,?)`,
+		uuid.New(), eventID, taskID, raw, now, now)
 	return err
 }
 
@@ -144,8 +144,8 @@ func nullInt(v sql.NullInt64) any {
 func countActiveTasks(ctx context.Context, tx *sql.Tx, episodeID uuid.UUID) (int, error) {
 	var n int
 	err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM system.agent_tasks
-		WHERE episode_id=$1 AND status IN ('PENDING','DISPATCHED','RUNNING','RETRY_WAIT')`, episodeID).Scan(&n)
+		SELECT COUNT(*) FROM alertflow_system.agent_tasks
+		WHERE episode_id=? AND status IN ('PENDING','DISPATCHED','RUNNING','RETRY_WAIT')`, episodeID).Scan(&n)
 	return n, err
 }
 
@@ -180,16 +180,16 @@ func (s *Store) touchTask(ctx context.Context, taskID, episodeID uuid.UUID, gene
 				return nil
 			}
 			_, err = tx.ExecContext(ctx, `
-				UPDATE system.agent_tasks
-				SET status='RUNNING', started_at=COALESCE(started_at,$2), lease_until=$3, updated_at=$2
-				WHERE task_id=$1`, taskID, now, lease)
+				UPDATE alertflow_system.agent_tasks
+				SET status='RUNNING', started_at=COALESCE(started_at,?), lease_until=?, updated_at=?
+				WHERE task_id=?`, now, lease, now, taskID)
 			ack.Message = "started"
 		} else if task.Status != TaskRunning {
 			ack.Message = "task is not running"
 			return nil
 		} else {
 			_, err = tx.ExecContext(ctx, `
-				UPDATE system.agent_tasks SET lease_until=$2, updated_at=$3 WHERE task_id=$1`, taskID, lease, now)
+				UPDATE alertflow_system.agent_tasks SET lease_until=?, updated_at=? WHERE task_id=?`, lease, now, taskID)
 			ack.Message = "heartbeat"
 		}
 		if err != nil {
@@ -235,6 +235,13 @@ func (s *Store) CompleteTask(ctx context.Context, in CompleteInput) (TaskAck, er
 			ack.Message = "duplicate completion"
 			return nil
 		}
+		// A lost callback reply must not consume the attempt budget twice. A new
+		// attempt gets a new generation before it leaves RETRY_WAIT.
+		if task.Status == TaskRetryWait {
+			ack.Accepted = in.Outcome == "RETRYABLE_FAILURE"
+			ack.Message = "attempt already completed"
+			return nil
+		}
 		if task.Status == TaskFailed || task.Status == TaskSucceeded {
 			ack.Message = "task already finished"
 			return nil
@@ -248,16 +255,16 @@ func (s *Store) CompleteTask(ctx context.Context, in CompleteInput) (TaskAck, er
 					return nil
 				}
 				if _, err := tx.ExecContext(ctx, `
-					UPDATE system.episode_input_versions
-					SET queue_status='PROCESSED', processed_at=$2
-					WHERE episode_id=$1 AND input_version BETWEEN $3 AND $4`,
-					ep.ID, now, task.From.Int64, task.To.Int64); err != nil {
+					UPDATE alertflow_system.episode_input_versions
+					SET queue_status='PROCESSED', processed_at=?
+					WHERE episode_id=? AND input_version BETWEEN ? AND ?`,
+					now, ep.ID, task.From.Int64, task.To.Int64); err != nil {
 					return err
 				}
 				ep.ProcessedInputVersion = task.To.Int64
 				if _, err := tx.ExecContext(ctx, `
-					UPDATE system.episodes SET processed_input_version=$2, updated_at=$3 WHERE episode_id=$1`,
-					ep.ID, ep.ProcessedInputVersion, now); err != nil {
+					UPDATE alertflow_system.episodes SET processed_input_version=?, updated_at=? WHERE episode_id=?`,
+					ep.ProcessedInputVersion, now, ep.ID); err != nil {
 					return err
 				}
 			} else {
@@ -275,16 +282,16 @@ func (s *Store) CompleteTask(ctx context.Context, in CompleteInput) (TaskAck, er
 				}
 			}
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE system.agent_tasks
-				SET status='SUCCEEDED', finished_at=$2, lease_until=NULL, updated_at=$2
-				WHERE task_id=$1`, in.TaskID, now); err != nil {
+				UPDATE alertflow_system.agent_tasks
+				SET status='SUCCEEDED', finished_at=?, lease_until=NULL, updated_at=?
+				WHERE task_id=?`, now, now, in.TaskID); err != nil {
 				return err
 			}
 			if task.Type == TaskArchive {
 				if _, err := tx.ExecContext(ctx, `
-					UPDATE system.episodes
-					SET status='ARCHIVED', archived_at=$2, updated_at=$2
-					WHERE episode_id=$1 AND status='RESOLVED'`, ep.ID, now); err != nil {
+					UPDATE alertflow_system.episodes
+					SET status='ARCHIVED', archived_at=?, updated_at=?
+					WHERE episode_id=? AND status='RESOLVED'`, now, now, ep.ID); err != nil {
 					return err
 				}
 				ep.Status = EpisodeArchived
@@ -318,22 +325,21 @@ func (s *Store) CompleteTask(ctx context.Context, in CompleteInput) (TaskAck, er
 				next = sql.NullTime{Time: now.Add(time.Duration(task.AttemptCount) * s.RetryBase), Valid: true}
 			}
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE system.agent_tasks
-				SET status=$2::varchar, attempt_count=$3, next_retry_at=$4::timestamptz, lease_until=NULL,
-				    last_error_code=$5::varchar, last_error_message=$6::text,
-				    finished_at=CASE WHEN $2::varchar='FAILED' THEN $7::timestamptz ELSE NULL::timestamptz END,
-				    updated_at=$7
-				WHERE task_id=$1`,
-				in.TaskID, status, task.AttemptCount, next,
-				nullStr(truncateText(in.ErrorCode, 100)), nullStr(truncateText(in.ErrorMessage, 4000)), now); err != nil {
+				UPDATE alertflow_system.agent_tasks
+				SET status=?, attempt_count=?, next_retry_at=?, lease_until=NULL,
+				    last_error_code=?, last_error_message=?,
+				    finished_at=CASE WHEN ?='FAILED' THEN ? ELSE NULL END,
+				    updated_at=?
+				WHERE task_id=?`,
+				status, task.AttemptCount, next, nullStr(truncateText(in.ErrorCode, 100)), nullStr(truncateText(in.ErrorMessage, 4000)), status, now, now, in.TaskID); err != nil {
 				return err
 			}
 			// 失败（含重试等待与永久失败）都要把该任务占用的输入版本退回 PENDING，
 			// 否则后续采样会一直命中 INPUT_GAP，监控数据永久停滞。
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE system.episode_input_versions
+				UPDATE alertflow_system.episode_input_versions
 				SET queue_status='PENDING', assigned_task_id=NULL
-				WHERE episode_id=$1 AND assigned_task_id=$2 AND queue_status='ASSIGNED'`,
+				WHERE episode_id=? AND assigned_task_id=? AND queue_status='ASSIGNED'`,
 				ep.ID, in.TaskID); err != nil {
 				return err
 			}
@@ -354,8 +360,10 @@ func archiveReady(ctx context.Context, tx *sql.Tx, episodeID, taskID uuid.UUID, 
 	}
 	var found string
 	err = tx.QueryRowContext(ctx, `
-		SELECT fd_id FROM system.episode_fault_document_refs
-		WHERE episode_id=$1 AND task_id=$2 AND execution_generation=$3 AND fd_id=$4`,
+		SELECT r.fd_id FROM alertflow_system.episode_fault_document_refs r
+		JOIN alertflow_cognitive.fault_documents d ON d.fd_id=r.fd_id AND d.episode_id=r.episode_id
+		    AND d.published_revision=r.index_revision AND d.index_status='READY'
+		WHERE r.episode_id=? AND r.task_id=? AND r.execution_generation=? AND r.fd_id=?`,
 		episodeID, taskID, generation, parsed).Scan(&found)
 	if err == sql.ErrNoRows {
 		return false, nil
@@ -368,11 +376,12 @@ func archiveReady(ctx context.Context, tx *sql.Tx, episodeID, taskID uuid.UUID, 
 
 // RegisterFaultDocumentInput 是 Python 在 FD 就绪后交给 Go 的回执。
 type RegisterFaultDocumentInput struct {
-	TaskID       uuid.UUID
-	EpisodeID    uuid.UUID
-	Generation   int64
-	FDID         string
-	ContentHash  string
+	TaskID        uuid.UUID
+	EpisodeID     uuid.UUID
+	Generation    int64
+	FDID          string
+	ContentHash   string
+	IndexRevision string
 }
 
 // RegisterFaultDocument 把归档回执写入 system 表。相同内容重复登记是幂等的。
@@ -400,12 +409,14 @@ func (s *Store) RegisterFaultDocument(ctx context.Context, in RegisterFaultDocum
 			message = "fd_id and content_hash are required"
 			return nil
 		}
-		var existing string
+		var existingHash, existingFD string
+		var existingRevision sql.NullString
 		err = tx.QueryRowContext(ctx, `
-			SELECT content_hash FROM system.episode_fault_document_refs
-			WHERE task_id=$1 AND execution_generation=$2`, in.TaskID, in.Generation).Scan(&existing)
+			SELECT content_hash, fd_id, index_revision FROM alertflow_system.episode_fault_document_refs
+			WHERE task_id=? AND execution_generation=?`, in.TaskID, in.Generation).Scan(&existingHash, &existingFD, &existingRevision)
 		if err == nil {
-			if existing != in.ContentHash {
+			if existingHash != in.ContentHash || existingFD != fdID.String() || !existingRevision.Valid ||
+				(in.IndexRevision != "" && in.IndexRevision != existingRevision.String) {
 				message = "idempotency conflict"
 				return nil
 			}
@@ -416,11 +427,36 @@ func (s *Store) RegisterFaultDocument(ctx context.Context, in RegisterFaultDocum
 		if err != sql.ErrNoRows {
 			return err
 		}
+		// A manual retry creates a new task at generation one. Only the live task
+		// may publish, even if an old task can still supply its own generation.
+		if ep.Status != EpisodeResolved || (task.Status != TaskRunning && task.Status != TaskPending && task.Status != TaskDispatched) {
+			message = "archive task is no longer active"
+			return nil
+		}
+		var revision string
+		err = tx.QueryRowContext(ctx, `
+			SELECT j.index_revision FROM alertflow_cognitive.fault_index_jobs j
+			JOIN alertflow_cognitive.fault_document_revisions r ON r.index_revision=j.index_revision AND r.fd_id=j.fd_id
+			JOIN alertflow_cognitive.fault_documents d ON d.fd_id=j.fd_id AND d.episode_id=? AND d.service_id=?
+			WHERE j.task_id=? AND j.execution_generation=? AND j.fd_id=? AND j.status='INDEXED' AND r.content_hash=?`,
+			in.EpisodeID, ep.ServiceID, in.TaskID, in.Generation, fdID, in.ContentHash).Scan(&revision)
+		if err == sql.ErrNoRows || (err == nil && in.IndexRevision != "" && revision != in.IndexRevision) {
+			message = "indexed fault document revision not found"
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE alertflow_cognitive.fault_documents
+			SET published_revision=?, index_status='READY', updated_at=? WHERE fd_id=? AND episode_id=?`,
+			revision, s.now(), fdID, ep.ID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO system.episode_fault_document_refs
-			(episode_id, fd_id, task_id, execution_generation, content_hash, registered_at)
-			VALUES ($1,$2,$3,$4,$5,$6)`,
-			in.EpisodeID, fdID, in.TaskID, in.Generation, in.ContentHash, s.now()); err != nil {
+			INSERT INTO alertflow_system.episode_fault_document_refs
+			(episode_id, fd_id, task_id, execution_generation, content_hash, index_revision, registered_at)
+			VALUES (?,?,?,?,?,?,?)`,
+			in.EpisodeID, fdID, in.TaskID, in.Generation, in.ContentHash, revision, s.now()); err != nil {
 			return err
 		}
 		registered = true
@@ -432,7 +468,7 @@ func (s *Store) RegisterFaultDocument(ctx context.Context, in RegisterFaultDocum
 
 func (s *Store) lockTask(ctx context.Context, tx *sql.Tx, taskID, episodeID uuid.UUID) (*episodeRow, taskRow, error) {
 	var serviceID uuid.UUID
-	err := tx.QueryRowContext(ctx, `SELECT service_id FROM system.episodes WHERE episode_id=$1`, episodeID).Scan(&serviceID)
+	err := tx.QueryRowContext(ctx, `SELECT service_id FROM alertflow_system.episodes WHERE episode_id=?`, episodeID).Scan(&serviceID)
 	if err == sql.ErrNoRows {
 		return nil, taskRow{}, errCode("EPISODE_NOT_FOUND", "episode not found", 404)
 	}
@@ -450,7 +486,7 @@ func (s *Store) lockTask(ctx context.Context, tx *sql.Tx, taskID, episodeID uuid
 	err = tx.QueryRowContext(ctx, `
 		SELECT task_id, episode_id, task_type, status, input_version_from, input_version_to,
 		       final_input_version, execution_generation, attempt_count, max_attempts
-		FROM system.agent_tasks WHERE task_id=$1 FOR UPDATE`, taskID).Scan(
+		FROM alertflow_system.agent_tasks WHERE task_id=? FOR UPDATE`, taskID).Scan(
 		&task.ID, &task.EpisodeID, &task.Type, &task.Status, &task.From, &task.To, &task.Final,
 		&task.Generation, &task.AttemptCount, &task.MaxAttempts)
 	if err == sql.ErrNoRows {
@@ -491,8 +527,8 @@ func (s *Store) RegisterArtifact(ctx context.Context, in RegisterArtifactInput) 
 		var cur sql.NullInt64
 		var hash sql.NullString
 		err = tx.QueryRowContext(ctx, `
-			SELECT artifact_version, content_hash FROM system.episode_artifact_refs
-			WHERE episode_id=$1 AND artifact_type=$2`, in.EpisodeID, in.ArtifactType).Scan(&cur, &hash)
+			SELECT artifact_version, content_hash FROM alertflow_system.episode_artifact_refs
+			WHERE episode_id=? AND artifact_type=?`, in.EpisodeID, in.ArtifactType).Scan(&cur, &hash)
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
@@ -502,10 +538,10 @@ func (s *Store) RegisterArtifact(ctx context.Context, in RegisterArtifactInput) 
 				return errCode("ARTIFACT_VERSION", "artifact version must start at 1", 409)
 			}
 			_, err = tx.ExecContext(ctx, `
-				INSERT INTO system.episode_artifact_refs
+				INSERT INTO alertflow_system.episode_artifact_refs
 				(episode_id, artifact_type, artifact_version, storage_key, content_type, content_hash,
 				 updated_by_task_id, execution_generation, updated_at)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+				VALUES (?,?,?,?,?,?,?,?,?)`,
 				in.EpisodeID, in.ArtifactType, in.Version, in.StorageKey, in.ContentType, in.ContentHash,
 				in.TaskID, in.Generation, now)
 			registered = err == nil
@@ -521,12 +557,11 @@ func (s *Store) RegisterArtifact(ctx context.Context, in RegisterArtifactInput) 
 			return errCode("ARTIFACT_VERSION", "artifact version conflict", 409)
 		}
 		_, err = tx.ExecContext(ctx, `
-			UPDATE system.episode_artifact_refs
-			SET artifact_version=$3, storage_key=$4, content_type=$5, content_hash=$6,
-			    updated_by_task_id=$7, execution_generation=$8, updated_at=$9
-			WHERE episode_id=$1 AND artifact_type=$2`,
-			in.EpisodeID, in.ArtifactType, in.Version, in.StorageKey, in.ContentType, in.ContentHash,
-			in.TaskID, in.Generation, now)
+			UPDATE alertflow_system.episode_artifact_refs
+			SET artifact_version=?, storage_key=?, content_type=?, content_hash=?,
+			    updated_by_task_id=?, execution_generation=?, updated_at=?
+			WHERE episode_id=? AND artifact_type=?`,
+			in.Version, in.StorageKey, in.ContentType, in.ContentHash, in.TaskID, in.Generation, now, in.EpisodeID, in.ArtifactType)
 		registered = err == nil
 		version = in.Version
 		return err
@@ -538,10 +573,10 @@ func (s *Store) RegisterArtifact(ctx context.Context, in RegisterArtifactInput) 
 func (s *Store) MarkDispatched(ctx context.Context, taskID uuid.UUID, generation int64) error {
 	now := s.now()
 	res, err := s.DB.ExecContext(ctx, `
-		UPDATE system.agent_tasks
-		SET status='DISPATCHED', lease_until=$3, updated_at=$4
-		WHERE task_id=$1 AND execution_generation=$2 AND status='PENDING'`,
-		taskID, generation, now.Add(s.Lease), now)
+		UPDATE alertflow_system.agent_tasks
+		SET status='DISPATCHED', lease_until=?, updated_at=?
+		WHERE task_id=? AND execution_generation=? AND status='PENDING'`,
+		now.Add(s.Lease), now, taskID, generation)
 	if err != nil {
 		return err
 	}
@@ -551,7 +586,7 @@ func (s *Store) MarkDispatched(ctx context.Context, taskID uuid.UUID, generation
 	}
 	var status string
 	var gen int64
-	err = s.DB.QueryRowContext(ctx, `SELECT status, execution_generation FROM system.agent_tasks WHERE task_id=$1`, taskID).Scan(&status, &gen)
+	err = s.DB.QueryRowContext(ctx, `SELECT status, execution_generation FROM alertflow_system.agent_tasks WHERE task_id=?`, taskID).Scan(&status, &gen)
 	if err != nil {
 		return err
 	}
@@ -565,8 +600,8 @@ func (s *Store) MarkDispatched(ctx context.Context, taskID uuid.UUID, generation
 func (s *Store) RecoverOnce(ctx context.Context) error {
 	now := s.now()
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT task_id, episode_id FROM system.agent_tasks
-		WHERE status IN ('DISPATCHED','RUNNING') AND lease_until IS NOT NULL AND lease_until < $1`, now)
+		SELECT task_id, episode_id FROM alertflow_system.agent_tasks
+		WHERE status IN ('DISPATCHED','RUNNING') AND lease_until IS NOT NULL AND lease_until < ?`, now)
 	if err != nil {
 		return err
 	}
@@ -610,7 +645,7 @@ func (s *Store) expireTask(ctx context.Context, taskID, episodeID uuid.UUID) err
 		}
 		leaseExpired := true
 		var lease sql.NullTime
-		_ = tx.QueryRowContext(ctx, `SELECT lease_until FROM system.agent_tasks WHERE task_id=$1`, taskID).Scan(&lease)
+		_ = tx.QueryRowContext(ctx, `SELECT lease_until FROM alertflow_system.agent_tasks WHERE task_id=?`, taskID).Scan(&lease)
 		if lease.Valid && lease.Time.After(now) {
 			leaseExpired = false
 		}
@@ -636,25 +671,25 @@ func (s *Store) failLocked(ctx context.Context, tx *sql.Tx, ep *episodeRow, task
 		next = sql.NullTime{Time: now.Add(time.Duration(task.AttemptCount) * s.RetryBase), Valid: true}
 	}
 	_, err := tx.ExecContext(ctx, `
-		UPDATE system.agent_tasks
-		SET status=$2, attempt_count=$3, next_retry_at=$4, lease_until=NULL,
-		    last_error_code=$5, last_error_message=$6, updated_at=$7
-		WHERE task_id=$1`,
-		in.TaskID, status, task.AttemptCount, next, in.ErrorCode, in.ErrorMessage, now)
+		UPDATE alertflow_system.agent_tasks
+		SET status=?, attempt_count=?, next_retry_at=?, lease_until=NULL,
+		    last_error_code=?, last_error_message=?, updated_at=?
+		WHERE task_id=?`,
+		status, task.AttemptCount, next, in.ErrorCode, in.ErrorMessage, now, in.TaskID)
 	if err != nil || status != TaskRetryWait {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `
-		UPDATE system.episode_input_versions
+		UPDATE alertflow_system.episode_input_versions
 		SET queue_status='PENDING', assigned_task_id=NULL
-		WHERE episode_id=$1 AND assigned_task_id=$2 AND queue_status='ASSIGNED'`, ep.ID, in.TaskID)
+		WHERE episode_id=? AND assigned_task_id=? AND queue_status='ASSIGNED'`, ep.ID, in.TaskID)
 	return err
 }
 
 func (s *Store) promoteRetries(ctx context.Context, now time.Time) error {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT task_id, episode_id FROM system.agent_tasks
-		WHERE status='RETRY_WAIT' AND next_retry_at IS NOT NULL AND next_retry_at <= $1`, now)
+		SELECT task_id, episode_id FROM alertflow_system.agent_tasks
+		WHERE status='RETRY_WAIT' AND next_retry_at IS NOT NULL AND next_retry_at <= ?`, now)
 	if err != nil {
 		return err
 	}
@@ -685,18 +720,18 @@ func (s *Store) requeueTask(ctx context.Context, taskID, episodeID uuid.UUID) er
 		now := s.now()
 		task.Generation++
 		_, err = tx.ExecContext(ctx, `
-			UPDATE system.agent_tasks
-			SET status='PENDING', execution_generation=$2, next_retry_at=NULL, updated_at=$3
-			WHERE task_id=$1`, taskID, task.Generation, now)
+			UPDATE alertflow_system.agent_tasks
+			SET status='PENDING', execution_generation=?, next_retry_at=NULL, updated_at=?
+			WHERE task_id=?`, task.Generation, now, taskID)
 		if err != nil {
 			return err
 		}
 		if task.Type == TaskDiagnosis && task.From.Valid {
 			if _, err := tx.ExecContext(ctx, `
-				UPDATE system.episode_input_versions
-				SET assigned_task_id=$2, queue_status='ASSIGNED'
-				WHERE episode_id=$1 AND input_version BETWEEN $3 AND $4 AND queue_status='PENDING'`,
-				ep.ID, taskID, task.From.Int64, task.To.Int64); err != nil {
+				UPDATE alertflow_system.episode_input_versions
+				SET assigned_task_id=?, queue_status='ASSIGNED'
+				WHERE episode_id=? AND input_version BETWEEN ? AND ? AND queue_status='PENDING'`,
+				taskID, ep.ID, task.From.Int64, task.To.Int64); err != nil {
 				return err
 			}
 		}
@@ -707,21 +742,21 @@ func (s *Store) requeueTask(ctx context.Context, taskID, episodeID uuid.UUID) er
 func (s *Store) backfillTasks(ctx context.Context, now time.Time) error {
 	// 启动自愈：永久失败任务占用的输入版本必须退回 PENDING，否则历史数据会让该 Episode 永远 INPUT_GAP。
 	if _, err := s.DB.ExecContext(ctx, `
-		UPDATE system.episode_input_versions v
-		SET queue_status='PENDING', assigned_task_id=NULL
-		FROM system.agent_tasks t
-		WHERE v.assigned_task_id=t.task_id AND v.queue_status='ASSIGNED' AND t.status='FAILED'`); err != nil {
+		UPDATE alertflow_system.episode_input_versions v
+		JOIN alertflow_system.agent_tasks t ON v.assigned_task_id=t.task_id
+		SET v.queue_status='PENDING', v.assigned_task_id=NULL
+		WHERE v.queue_status='ASSIGNED' AND t.status='FAILED'`); err != nil {
 		return err
 	}
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT e.episode_id, e.service_id
-		FROM system.episodes e
+		FROM alertflow_system.episodes e
 		WHERE e.status='ACTIVE'
 		  AND EXISTS (
-		    SELECT 1 FROM system.episode_input_versions v
+		    SELECT 1 FROM alertflow_system.episode_input_versions v
 		    WHERE v.episode_id=e.episode_id AND v.queue_status='PENDING')
 		  AND NOT EXISTS (
-		    SELECT 1 FROM system.agent_tasks t
+		    SELECT 1 FROM alertflow_system.agent_tasks t
 		    WHERE t.episode_id=e.episode_id AND t.status IN ('PENDING','DISPATCHED','RUNNING','RETRY_WAIT'))`)
 	if err != nil {
 		return err
@@ -755,10 +790,10 @@ func (s *Store) backfillTasks(ctx context.Context, now time.Time) error {
 
 func (s *Store) backfillArchive(ctx context.Context, now time.Time) error {
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT episode_id, service_id FROM system.episodes e
+		SELECT episode_id, service_id FROM alertflow_system.episodes e
 		WHERE status='RESOLVED'
 		  AND NOT EXISTS (
-		    SELECT 1 FROM system.agent_tasks t
+		    SELECT 1 FROM alertflow_system.agent_tasks t
 		    WHERE t.episode_id=e.episode_id AND t.task_type='ARCHIVE'
 		      AND t.status IN ('PENDING','DISPATCHED','RUNNING','RETRY_WAIT','SUCCEEDED'))`)
 	if err != nil {
@@ -800,7 +835,7 @@ func (s *Store) RetryDiagnosis(ctx context.Context, episodeID uuid.UUID) (uuid.U
 	var id uuid.UUID
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var serviceID uuid.UUID
-		if err := tx.QueryRowContext(ctx, `SELECT service_id FROM system.episodes WHERE episode_id=$1`, episodeID).Scan(&serviceID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT service_id FROM alertflow_system.episodes WHERE episode_id=?`, episodeID).Scan(&serviceID); err != nil {
 			return err
 		}
 		if err := lockService(ctx, tx, serviceID); err != nil {
@@ -822,17 +857,17 @@ func (s *Store) RetryDiagnosis(ctx context.Context, episodeID uuid.UUID) (uuid.U
 		}
 		var failed int
 		if err := tx.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM system.agent_tasks
-			WHERE episode_id=$1 AND task_type='DIAGNOSIS' AND status='FAILED'`, episodeID).Scan(&failed); err != nil {
+			SELECT COUNT(*) FROM alertflow_system.agent_tasks
+			WHERE episode_id=? AND task_type='DIAGNOSIS' AND status='FAILED'`, episodeID).Scan(&failed); err != nil {
 			return err
 		}
 		if failed == 0 {
 			return errCode("NOTHING_TO_RETRY", "no failed diagnosis task", 409)
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE system.episode_input_versions
+			UPDATE alertflow_system.episode_input_versions
 			SET queue_status='PENDING', assigned_task_id=NULL
-			WHERE episode_id=$1 AND input_version > $2 AND queue_status <> 'PROCESSED'`,
+			WHERE episode_id=? AND input_version > ? AND queue_status <> 'PROCESSED'`,
 			episodeID, ep.ProcessedInputVersion); err != nil {
 			return err
 		}
@@ -841,8 +876,8 @@ func (s *Store) RetryDiagnosis(ctx context.Context, episodeID uuid.UUID) (uuid.U
 			return err
 		}
 		err = tx.QueryRowContext(ctx, `
-			SELECT task_id FROM system.agent_tasks
-			WHERE episode_id=$1 AND status='PENDING' AND task_type='DIAGNOSIS'
+			SELECT task_id FROM alertflow_system.agent_tasks
+			WHERE episode_id=? AND status='PENDING' AND task_type='DIAGNOSIS'
 			ORDER BY created_at DESC LIMIT 1`, episodeID).Scan(&id)
 		if err == sql.ErrNoRows {
 			return errCode("NOTHING_TO_RETRY", "no unprocessed input version", 409)
@@ -858,7 +893,7 @@ func (s *Store) RetryArchive(ctx context.Context, episodeID uuid.UUID) (uuid.UUI
 	var id uuid.UUID
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var serviceID uuid.UUID
-		if err := tx.QueryRowContext(ctx, `SELECT service_id FROM system.episodes WHERE episode_id=$1`, episodeID).Scan(&serviceID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT service_id FROM alertflow_system.episodes WHERE episode_id=?`, episodeID).Scan(&serviceID); err != nil {
 			return err
 		}
 		if err := lockService(ctx, tx, serviceID); err != nil {
@@ -882,8 +917,8 @@ func (s *Store) RetryArchive(ctx context.Context, episodeID uuid.UUID) (uuid.UUI
 			return err
 		}
 		return tx.QueryRowContext(ctx, `
-			SELECT task_id FROM system.agent_tasks
-			WHERE episode_id=$1 AND task_type='ARCHIVE' AND status='PENDING'
+			SELECT task_id FROM alertflow_system.agent_tasks
+			WHERE episode_id=? AND task_type='ARCHIVE' AND status='PENDING'
 			ORDER BY created_at DESC LIMIT 1`, episodeID).Scan(&id)
 	})
 	return id, err
@@ -902,10 +937,10 @@ func (s *Store) ClaimOutbox(ctx context.Context, limit int) ([]OutboxMessage, er
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT outbox_id, payload FROM system.outbox_events
-		WHERE published_at IS NULL AND next_retry_at <= $1
+		SELECT outbox_id, payload FROM alertflow_system.outbox_events
+		WHERE published_at IS NULL AND next_retry_at <= ?
 		ORDER BY created_at
-		LIMIT $2
+		LIMIT ?
 		FOR UPDATE SKIP LOCKED`, s.now(), limit)
 	if err != nil {
 		return nil, err
@@ -931,15 +966,15 @@ func (s *Store) ClaimOutbox(ctx context.Context, limit int) ([]OutboxMessage, er
 
 func (s *Store) MarkPublished(ctx context.Context, outboxID uuid.UUID) error {
 	_, err := s.DB.ExecContext(ctx, `
-		UPDATE system.outbox_events SET published_at=$2 WHERE outbox_id=$1 AND published_at IS NULL`, outboxID, s.now())
+		UPDATE alertflow_system.outbox_events SET published_at=? WHERE outbox_id=? AND published_at IS NULL`, s.now(), outboxID)
 	return err
 }
 
 func (s *Store) MarkPublishFailed(ctx context.Context, outboxID uuid.UUID) error {
 	_, err := s.DB.ExecContext(ctx, `
-		UPDATE system.outbox_events
-		SET publish_attempts=publish_attempts+1, next_retry_at=$2
-		WHERE outbox_id=$1 AND published_at IS NULL`, outboxID, s.now().Add(s.RetryBase))
+		UPDATE alertflow_system.outbox_events
+		SET publish_attempts=publish_attempts+1, next_retry_at=?
+		WHERE outbox_id=? AND published_at IS NULL`, s.now().Add(s.RetryBase), outboxID)
 	return err
 }
 

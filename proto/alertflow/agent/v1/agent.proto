@@ -185,6 +185,8 @@ message RegisterFaultDocumentRequest {
   int64 execution_generation = 3;
   string fd_id = 4;
   string content_hash = 5;
+  // Identifies the immutable text and vector index built for this task.
+  string index_revision = 6;
 }
 
 message RegisterFaultDocumentResponse {

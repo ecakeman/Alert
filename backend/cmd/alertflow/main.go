@@ -26,13 +26,21 @@ import (
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	databaseURL := env("ALERTFLOW_DATABASE_URL", "postgres://alertflow:alertflow@127.0.0.1:5432/alertflow?sslmode=disable")
+	if len(os.Args) > 1 && (len(os.Args) != 2 || os.Args[1] != "migrate") {
+		log.Error("usage: alertflow [migrate]")
+		os.Exit(2)
+	}
+	databaseURL := env("ALERTFLOW_DATABASE_URL", db.DefaultDSN)
 	conn, err := db.Open(databaseURL)
 	if err != nil {
 		log.Error("database", "err", err)
 		os.Exit(1)
 	}
 	defer conn.Close()
+	if len(os.Args) == 2 {
+		log.Info("MySQL migrations applied")
+		return
+	}
 	store := system.New(conn)
 	var aside cache.Aside
 	if redisURL := os.Getenv("ALERTFLOW_REDIS_URL"); redisURL != "" {

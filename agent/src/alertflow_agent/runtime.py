@@ -8,29 +8,32 @@ from datetime import datetime, timezone
 
 import grpc
 import httpx
+import asyncmy
 from google.protobuf.json_format import MessageToDict
-from pgvector.psycopg import register_vector_async
-from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
+from langgraph.checkpoint.mysql.asyncmy import AsyncMySaver
 
 from alertflow_agent.artifacts import read_artifact
-from alertflow_agent.fd import connect, fault_content_hash, save_fault_document, search_faults
+from alertflow_agent.db import connect, connection_options
+from alertflow_agent.fault_vectors import FaultVectors
+from alertflow_agent.fd import existing_job, index_job, save_fault_document, search_faults
 from alertflow_agent.gen.alertflow.agent.v1 import agent_pb2, agent_pb2_grpc
 from alertflow_agent.http_app import create_app
 from alertflow_agent.invocation import KnowledgeClient
 from alertflow_agent.mcp_client import MCP_TOOL_NAMES, McpClient, bounded_text
 from alertflow_agent.mcp_gateway import McpGateway
-from alertflow_agent.receipts import accept_task, advisory_lock, advisory_unlock, mark_finished, mark_running, unfinished
+from alertflow_agent.receipts import (
+    accept_task, advisory_lock, advisory_unlock, mark_finished, mark_running, pending_completion,
+    prepare_completion, unfinished,
+)
 from alertflow_agent.workflow import ArchiveModel, model_from_env, run_archive, run_diagnosis
-
-try:
-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-except Exception:  # pragma: no cover
-    AsyncPostgresSaver = None
 
 RPC_TIMEOUT = 30
 
 LOGGER = logging.getLogger(__name__)
+
+
+class TaskRejected(RuntimeError):
+    """Go has declined this execution or its callback."""
 
 
 def _int_env(name: str, default: int) -> int:
@@ -54,10 +57,11 @@ async def _mcp_catalog(client) -> tuple[list[dict], str]:
 
 
 class SystemClient:
-    def __init__(self, stub, db):
+    def __init__(self, stub, db, vectors=None):
         self.stub = stub
         self.db = db
-        self.fault_hash = ""
+        self.fault_job = None
+        self.vectors = vectors if vectors is not None else FaultVectors()
         self.invocation = None
         self.mcp = None
 
@@ -114,7 +118,7 @@ class SystemClient:
         return records
 
     async def search_faults(self, state, query: str):
-        return await search_faults(self.db, state["service_id"], query)
+        return await search_faults(self.db, state["service_id"], query, vectors=self.vectors)
 
     async def register_artifact(self, state, artifact_type: str, version: int, content_type: str, content_hash: str):
         kind = agent_pb2.ARTIFACT_TYPE_DIAGNOSIS_REPORT if artifact_type == "DIAGNOSIS_REPORT" else agent_pb2.ARTIFACT_TYPE_INVESTIGATION
@@ -127,26 +131,42 @@ class SystemClient:
             raise RuntimeError("artifact registration rejected")
 
     async def save_fault(self, task, investigation, report, index):
-        self.fault_hash = fault_content_hash(investigation, report)
-        return await save_fault_document(self.db, task["episode_id"], task["service_id"], investigation, report, index)
+        self.fault_job = await save_fault_document(
+            self.db, task["episode_id"], task["service_id"], investigation, report, index,
+            task_id=task["task_id"], generation=task["execution_generation"], vectors=self.vectors,
+        )
+        return self.fault_job.fd_id
 
-    async def register_fault_document(self, task, fd_id: str, content_hash: str):
+    async def archive(self, model, task):
+        # A previous execution may have committed the immutable input before losing the Chroma or gRPC reply.
+        job = await existing_job(self.db, task['task_id'], task['execution_generation'])
+        if job is None:
+            await run_archive(model, self, task)
+        else:
+            self.fault_job = await index_job(self.db, task['task_id'], task['execution_generation'], job, self.vectors)
+        job = self.fault_job
         response = await self.stub.RegisterFaultDocument(agent_pb2.RegisterFaultDocumentRequest(
             task_id=task["task_id"], episode_id=task["episode_id"],
-            execution_generation=int(task["execution_generation"]), fd_id=fd_id, content_hash=content_hash,
+            execution_generation=int(task["execution_generation"]), fd_id=job.fd_id, content_hash=job.content_hash,
+            index_revision=job.index_revision,
         ), timeout=RPC_TIMEOUT)
         if not response.registered:
             raise RuntimeError(response.message or "fault document registration rejected")
+        return job.fd_id
 
     async def started(self, task):
-        await self.stub.ReportTaskStarted(agent_pb2.ReportTaskStartedRequest(
+        ack = await self.stub.ReportTaskStarted(agent_pb2.ReportTaskStartedRequest(
             task_id=task["task_id"], episode_id=task["episode_id"], execution_generation=int(task["execution_generation"]),
         ), timeout=RPC_TIMEOUT)
+        if not ack.accepted:
+            raise TaskRejected(ack.message or "start rejected")
 
     async def heartbeat(self, task):
-        await self.stub.HeartbeatTask(agent_pb2.HeartbeatTaskRequest(
+        ack = await self.stub.HeartbeatTask(agent_pb2.HeartbeatTaskRequest(
             task_id=task["task_id"], episode_id=task["episode_id"], execution_generation=int(task["execution_generation"]),
         ), timeout=RPC_TIMEOUT)
+        if not ack.accepted:
+            raise TaskRejected(ack.message or "heartbeat rejected")
 
     async def complete(self, task, outcome: str, processed: int = 0, fd_id: str = "", error: str = ""):
         kind = agent_pb2.AGENT_TASK_TYPE_ARCHIVE if task["task_type"] == "ARCHIVE" else agent_pb2.AGENT_TASK_TYPE_DIAGNOSIS
@@ -158,7 +178,7 @@ class SystemClient:
             processed_input_version=int(processed), fd_id=fd_id, error_code=error_code, error_message=error[:400],
         ), timeout=RPC_TIMEOUT)
         if not ack.accepted:
-            raise RuntimeError(ack.message or "complete rejected")
+            raise TaskRejected(ack.message or "complete rejected")
 
 
 def _ts(value: datetime):
@@ -180,8 +200,9 @@ class AgentRuntime:
         self.model = None
         self.archive_model = None
         self.checkpointer = None
-        self.pool: AsyncConnectionPool | None = None
-        self.checkpoint_pool: AsyncConnectionPool | None = None
+        self.pool = None
+        self.checkpoint_pool = None
+        self.vectors = FaultVectors()
         self.queue: asyncio.Queue | None = None
         self.known: set[str] = set()
         self.lock = asyncio.Lock()
@@ -199,11 +220,7 @@ class AgentRuntime:
             self.http_client = httpx.AsyncClient(timeout=60)
         self.model = model_from_env(self.http_client)
         self.archive_model = ArchiveModel(self.http_client)
-        self.pool = AsyncConnectionPool(
-            conninfo=self.dsn, min_size=1, max_size=max(4, self.max_concurrent), open=False,
-            kwargs={"prepare_threshold": 0}, configure=_prepare_business,
-        )
-        await self.pool.open()
+        self.pool = await asyncmy.create_pool(minsize=1, maxsize=max(4, self.max_concurrent), **connection_options(self.dsn))
         await self._open_checkpointer()
         self.queue = asyncio.Queue(maxsize=self.queue_capacity)
         self.channel = grpc.aio.insecure_channel(self.go_target)
@@ -232,16 +249,15 @@ class AgentRuntime:
         self.initialized = True
 
     async def _open_checkpointer(self):
-        if AsyncPostgresSaver is None:
-            return
-        self.checkpoint_pool = AsyncConnectionPool(
-            conninfo=self.dsn, min_size=1, max_size=max(4, self.max_concurrent), open=False,
-            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
-            configure=_prepare_checkpoint,
-        )
-        await self.checkpoint_pool.open()
-        self.checkpointer = AsyncPostgresSaver(self.checkpoint_pool)
-        await self.checkpointer.setup()
+        self.checkpoint_pool = await asyncmy.create_pool(minsize=1, maxsize=max(4, self.max_concurrent),
+                                                        **connection_options(self.dsn))
+        self.checkpointer = AsyncMySaver(self.checkpoint_pool)
+        async with self.pool.acquire() as guard:
+            key = await advisory_lock(guard, 'checkpoint-schema-migration')
+            try:
+                await self.checkpointer.setup()
+            finally:
+                await advisory_unlock(guard, key)
 
     async def readiness(self, http_ready: bool) -> tuple[bool, str]:
         if self.closing:
@@ -255,7 +271,7 @@ class AgentRuntime:
         if not self.workers_started:
             return False, "workers not started"
         try:
-            async with self.pool.connection() as conn:
+            async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
                     await cur.execute("SELECT 1")
                     await cur.fetchone()
@@ -266,7 +282,7 @@ class AgentRuntime:
     async def submit(self, task: dict) -> dict:
         if self.closing:
             return {"accepted": False, "duplicate": False, "status": "", "message": "shutting down"}
-        async with self.pool.connection() as conn:
+        async with self.pool.acquire() as conn:
             result = await accept_task(conn, task)
         if result.get("accepted") and not result.get("duplicate"):
             task["thread_id"] = result["thread_id"]
@@ -295,7 +311,12 @@ class AgentRuntime:
                 if task is None:
                     return
                 await self.execute(task)
+            except Exception:
+                LOGGER.exception("task %s will be recovered from its receipt", task["task_id"])
             finally:
+                if task is not None:
+                    async with self.lock:
+                        self.known.discard(task["task_id"])
                 self.queue.task_done()
 
     async def _heartbeat_loop(self, client, task):
@@ -304,69 +325,79 @@ class AgentRuntime:
             await asyncio.sleep(10)
             try:
                 await client.heartbeat(task)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, TaskRejected):
                 raise
             except Exception:
                 continue
 
-    async def execute(self, task: dict):
-        conn = await connect(self.dsn)
-        thread_id = task.get("thread_id") or f"diagnosis:{task['episode_id']}"
-        key = None
-        heartbeat = None
-        client = SystemClient(agent_pb2_grpc.SystemGatewayServiceStub(self.channel), conn)
-        client.invocation = self.invocation_client
-        client.mcp = self.mcp_client
+    async def _run_task(self, client, task):
+        snap = await client.get_input(task)
+        task["service_id"] = snap.service_id
+        if task["task_type"] == "ARCHIVE":
+            fd_id = await client.archive(self.archive_model, task)
+            return {"outcome": "SUCCEEDED", "fd_id": fd_id}
+        task["service_name"] = snap.service_name
+        task["episode_started_at"] = snap.episode_started_at.ToDatetime(timezone.utc).isoformat()
+        task["knowledge_enabled"] = self.knowledge_enabled
+        task["mcp_tools"], task["mcp_error"] = await _mcp_catalog(self.mcp_client)
+        await run_diagnosis(self.model, client, task, self.checkpointer)
+        return {"outcome": "SUCCEEDED", "processed": int(task.get("input_version_to") or 0)}
+
+    async def _run_with_lease(self, client, task):
+        await client.started(task)
+        await client.heartbeat(task)
+        heartbeat = asyncio.create_task(self._heartbeat_loop(client, task))
+        work = asyncio.create_task(self._run_task(client, task))
         try:
-            key = await advisory_lock(conn, thread_id)
-            await mark_running(conn, task["task_id"])
-            await client.started(task)
-            await client.heartbeat(task)
-            heartbeat = asyncio.create_task(self._heartbeat_loop(client, task))
-            if task["task_type"] == "ARCHIVE":
-                snap = await client.get_input(task)
-                task["service_id"] = snap.service_id
-                fd_id = await run_archive(self.archive_model, client, task)
-                await client.register_fault_document(task, fd_id, client.fault_hash)
-                await client.complete(task, "SUCCEEDED", fd_id=fd_id)
-            else:
-                snap = await client.get_input(task)
-                task["service_name"] = snap.service_name
-                task["service_id"] = snap.service_id
-                task["episode_started_at"] = snap.episode_started_at.ToDatetime(timezone.utc).isoformat()
-                task["knowledge_enabled"] = self.knowledge_enabled
-                task["mcp_tools"], task["mcp_error"] = await _mcp_catalog(self.mcp_client)
-                await run_diagnosis(self.model, client, task, self.checkpointer)
-                await client.complete(task, "SUCCEEDED", processed=int(task.get("input_version_to") or 0))
-            await mark_finished(conn, task["task_id"], "COMPLETED", {"outcome": "SUCCEEDED"}, "CONFIRMED")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            LOGGER.exception("task %s failed", task.get("task_id"))
-            try:
-                await client.complete(task, "RETRYABLE_FAILURE", error=type(exc).__name__ + ": " + str(exc)[:400])
-            except Exception as complete_exc:
-                LOGGER.warning("complete task %s failed: %r", task.get("task_id"), complete_exc)
-            try:
-                await mark_finished(conn, task["task_id"], "FAILED", {"error": str(exc)[:400]}, "SENT")
-            except Exception:
-                await conn.rollback()
+            done, _ = await asyncio.wait((heartbeat, work), return_when=asyncio.FIRST_COMPLETED)
+            if heartbeat in done:
+                await heartbeat
+            return await work
         finally:
-            if heartbeat is not None:
-                heartbeat.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await heartbeat
-            if key is not None:
+            heartbeat.cancel()
+            work.cancel()
+            await asyncio.gather(heartbeat, work, return_exceptions=True)
+
+    async def execute(self, task: dict):
+        task_id, generation = task["task_id"], task["execution_generation"]
+        conn = await connect(self.dsn)
+        key = None
+        try:
+            key = await advisory_lock(conn, task["thread_id"])
+            if not await mark_running(conn, task_id, generation):
+                return
+            client = SystemClient(agent_pb2_grpc.SystemGatewayServiceStub(self.channel), conn, self.vectors)
+            client.invocation = self.invocation_client
+            client.mcp = self.mcp_client
+            result = await pending_completion(conn, task_id, generation)
+            if result is None:
                 try:
+                    result = await self._run_with_lease(client, task)
+                except TaskRejected as exc:
+                    await mark_finished(conn, task_id, generation, "FAILED", {"error": str(exc)}, "NOT_SENT")
+                    return
+                except Exception as exc:
+                    LOGGER.exception("task %s failed", task_id)
+                    result = {"outcome": "RETRYABLE_FAILURE", "error": f"{type(exc).__name__}: {exc}"[:400]}
+                if not await prepare_completion(conn, task_id, generation, result):
+                    return
+
+            # A transport error leaves the intent recoverable. A replacement process sends the same callback.
+            try:
+                await client.complete(task, **result)
+            except TaskRejected as exc:
+                await mark_finished(conn, task_id, generation, "FAILED", {**result, "rejection": str(exc)}, "SENT")
+                return
+            status = "COMPLETED" if result["outcome"] == "SUCCEEDED" else "FAILED"
+            await mark_finished(conn, task_id, generation, status, result, "CONFIRMED")
+        finally:
+            if key is not None:
+                with contextlib.suppress(Exception):
                     await advisory_unlock(conn, key)
-                except Exception:
-                    pass
-            await conn.close()
-            async with self.lock:
-                self.known.discard(task["task_id"])
+            conn.close()
 
     async def recover_once(self):
-        async with self.pool.connection() as conn:
+        async with self.pool.acquire() as conn:
             rows = await unfinished(conn)
         for row in rows:
             row["thread_id"] = row.get("thread_id") or f"diagnosis:{row['episode_id']}"
@@ -415,9 +446,11 @@ class AgentRuntime:
         if self.channel is not None:
             await self.channel.close()
         if self.checkpoint_pool is not None:
-            await self.checkpoint_pool.close()
+            self.checkpoint_pool.close()
+            await self.checkpoint_pool.wait_closed()
         if self.pool is not None:
-            await self.pool.close()
+            self.pool.close()
+            await self.pool.wait_closed()
         if self.owns_http_client and self.http_client is not None:
             await self.http_client.aclose()
 
@@ -436,7 +469,7 @@ class ExecutionService(agent_pb2_grpc.AgentExecutionServiceServicer):
 
     async def GetArtifact(self, request, context):
         kind = "DIAGNOSIS_REPORT" if request.artifact_type == agent_pb2.ARTIFACT_TYPE_DIAGNOSIS_REPORT else "INVESTIGATION"
-        async with self.runtime.pool.connection() as conn:
+        async with self.runtime.pool.acquire() as conn:
             row = await read_artifact(conn, request.episode_id, kind)
         if row is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "artifact not found")
@@ -469,14 +502,6 @@ def _task_from_request(request) -> dict:
         "monitor_point_ids": points,
         "app_event_ids": events,
     }
-
-
-async def _prepare_business(conn):
-    await register_vector_async(conn)
-
-
-async def _prepare_checkpoint(conn):
-    await conn.execute("SET search_path TO cognitive, public")
 
 
 def _parse_addr(raw: str) -> tuple[str, int]:

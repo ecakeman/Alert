@@ -1392,8 +1392,10 @@ type RegisterFaultDocumentRequest struct {
 	ExecutionGeneration int64                  `protobuf:"varint,3,opt,name=execution_generation,json=executionGeneration,proto3" json:"execution_generation,omitempty"`
 	FdId                string                 `protobuf:"bytes,4,opt,name=fd_id,json=fdId,proto3" json:"fd_id,omitempty"`
 	ContentHash         string                 `protobuf:"bytes,5,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Identifies the immutable text and vector index built for this task.
+	IndexRevision string `protobuf:"bytes,6,opt,name=index_revision,json=indexRevision,proto3" json:"index_revision,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RegisterFaultDocumentRequest) Reset() {
@@ -1457,6 +1459,13 @@ func (x *RegisterFaultDocumentRequest) GetFdId() string {
 func (x *RegisterFaultDocumentRequest) GetContentHash() string {
 	if x != nil {
 		return x.ContentHash
+	}
+	return ""
+}
+
+func (x *RegisterFaultDocumentRequest) GetIndexRevision() string {
+	if x != nil {
+		return x.IndexRevision
 	}
 	return ""
 }
@@ -1641,14 +1650,15 @@ const file_alertflow_agent_v1_agent_proto_rawDesc = "" +
 	"\aTaskAck\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x17\n" +
 	"\atask_id\x18\x02 \x01(\tR\x06taskId\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"\xc1\x01\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"\xe8\x01\n" +
 	"\x1cRegisterFaultDocumentRequest\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1d\n" +
 	"\n" +
 	"episode_id\x18\x02 \x01(\tR\tepisodeId\x121\n" +
 	"\x14execution_generation\x18\x03 \x01(\x03R\x13executionGeneration\x12\x13\n" +
 	"\x05fd_id\x18\x04 \x01(\tR\x04fdId\x12!\n" +
-	"\fcontent_hash\x18\x05 \x01(\tR\vcontentHash\"Y\n" +
+	"\fcontent_hash\x18\x05 \x01(\tR\vcontentHash\x12%\n" +
+	"\x0eindex_revision\x18\x06 \x01(\tR\rindexRevision\"Y\n" +
 	"\x1dRegisterFaultDocumentResponse\x12\x1e\n" +
 	"\n" +
 	"registered\x18\x01 \x01(\bR\n" +

@@ -2,6 +2,7 @@ package system
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,16 +13,16 @@ func (s *Store) PublishPending(ctx context.Context, limit int, send func(payload
 	if limit <= 0 {
 		limit = 16
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT outbox_id, payload FROM system.outbox_events
-		WHERE published_at IS NULL AND next_retry_at <= $1
+		SELECT outbox_id, payload FROM alertflow_system.outbox_events
+		WHERE published_at IS NULL AND next_retry_at <= ?
 		ORDER BY created_at
-		LIMIT $2
+		LIMIT ?
 		FOR UPDATE SKIP LOCKED`, s.now(), limit)
 	if err != nil {
 		return 0, err
@@ -48,15 +49,15 @@ func (s *Store) PublishPending(ctx context.Context, limit int, send func(payload
 	for _, it := range batch {
 		if err := send(it.payload); err != nil {
 			if _, uerr := tx.ExecContext(ctx, `
-				UPDATE system.outbox_events
-				SET publish_attempts=publish_attempts+1, next_retry_at=$2
-				WHERE outbox_id=$1`, it.id, now.Add(s.RetryBase)); uerr != nil {
+				UPDATE alertflow_system.outbox_events
+				SET publish_attempts=publish_attempts+1, next_retry_at=?
+				WHERE outbox_id=?`, now.Add(s.RetryBase), it.id); uerr != nil {
 				return published, uerr
 			}
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE system.outbox_events SET published_at=$2 WHERE outbox_id=$1`, it.id, now); err != nil {
+			UPDATE alertflow_system.outbox_events SET published_at=? WHERE outbox_id=?`, now, it.id); err != nil {
 			return published, err
 		}
 		published++
@@ -67,7 +68,7 @@ func (s *Store) PublishPending(ctx context.Context, limit int, send func(payload
 // UnpublishedCount 给测试和恢复扫描看还有没有未发布事件。
 func (s *Store) UnpublishedCount(ctx context.Context) (int, error) {
 	var n int
-	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM system.outbox_events WHERE published_at IS NULL`).Scan(&n)
+	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM alertflow_system.outbox_events WHERE published_at IS NULL`).Scan(&n)
 	return n, err
 }
 
@@ -75,14 +76,14 @@ func (s *Store) UnpublishedCount(ctx context.Context) (int, error) {
 func (s *Store) TaskGeneration(ctx context.Context, taskID uuid.UUID) (int64, string, error) {
 	var gen int64
 	var status string
-	err := s.DB.QueryRowContext(ctx, `SELECT execution_generation, status FROM system.agent_tasks WHERE task_id=$1`, taskID).Scan(&gen, &status)
+	err := s.DB.QueryRowContext(ctx, `SELECT execution_generation, status FROM alertflow_system.agent_tasks WHERE task_id=?`, taskID).Scan(&gen, &status)
 	return gen, status, err
 }
 
 // LeaseUntil 读取租约，供过期测试使用。
 func (s *Store) ForceLeaseExpired(ctx context.Context, taskID uuid.UUID, at time.Time) error {
 	_, err := s.DB.ExecContext(ctx, `
-		UPDATE system.agent_tasks SET status='RUNNING', lease_until=$2, started_at=COALESCE(started_at,$2) WHERE task_id=$1`,
-		taskID, at)
+		UPDATE alertflow_system.agent_tasks SET status='RUNNING', lease_until=?, started_at=COALESCE(started_at,?) WHERE task_id=?`,
+		at, at, taskID)
 	return err
 }

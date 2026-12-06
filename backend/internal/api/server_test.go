@@ -9,26 +9,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ecakeman/alertflow/backend/internal/db"
 	"github.com/ecakeman/alertflow/backend/internal/system"
+	"github.com/ecakeman/alertflow/backend/internal/testdb"
 	"github.com/google/uuid"
 )
 
 func testAPI(t *testing.T) *Server {
 	t.Helper()
-	conn, err := db.Open("postgres://alertflow:alertflow@127.0.0.1:55433/alertflow?sslmode=disable")
-	if err != nil {
-		t.Fatalf("postgres: %v", err)
-	}
-	t.Cleanup(func() { conn.Close() })
-	if _, err := conn.Exec(`TRUNCATE
-		system.episode_input_versions, system.episode_artifact_refs, system.outbox_events,
-		system.agent_tasks, system.episode_app_events, system.application_event_receipts,
-		system.episodes, system.service_monitor_points, system.service_source_states,
-		system.service_monitor_target_states, system.service_monitor_targets, system.services
-		CASCADE`); err != nil {
-		t.Fatal(err)
-	}
+	conn := testdb.Open(t)
 	return &Server{Store: system.New(conn)}
 }
 

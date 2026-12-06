@@ -159,7 +159,7 @@ func completePendingDiagnoses(t *testing.T, s *Store, episode uuid.UUID) {
 			return
 		}
 		var to, gen int64
-		if err := s.DB.QueryRow(`SELECT input_version_to, execution_generation FROM system.agent_tasks WHERE task_id=$1`, *ep.ActiveTaskID).Scan(&to, &gen); err != nil {
+		if err := s.DB.QueryRow(`SELECT input_version_to, execution_generation FROM alertflow_system.agent_tasks WHERE task_id=?`, *ep.ActiveTaskID).Scan(&to, &gen); err != nil {
 			t.Fatal(err)
 		}
 		ack, err := s.CompleteTask(ctx, CompleteInput{

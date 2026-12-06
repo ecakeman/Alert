@@ -130,7 +130,7 @@ func TestKubernetesTargetFileSyncPreservesStateAndScope(t *testing.T) {
 		t.Fatalf("manual target not preserved: %+v %v", view, err)
 	}
 	var count int
-	if err := s.DB.QueryRow(`SELECT count(*) FROM system.service_monitor_points WHERE target_id=$1`, id).Scan(&count); err != nil || count != 1 {
+	if err := s.DB.QueryRow(`SELECT count(*) FROM alertflow_system.service_monitor_points WHERE target_id=?`, id).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("historical points=%d err=%v", count, err)
 	}
 	visible, err = s.DiagnosisKubernetesTargets(ctx, task, ep.EpisodeID, 1, result.InputVersion)

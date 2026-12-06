@@ -8,36 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ecakeman/alertflow/backend/internal/db"
+	"github.com/ecakeman/alertflow/backend/internal/testdb"
 	"github.com/google/uuid"
 )
 
 func testStore(t *testing.T) *Store {
 	t.Helper()
-	conn, err := db.Open("postgres://alertflow:alertflow@127.0.0.1:55433/alertflow?sslmode=disable")
-	if err != nil {
-		t.Fatalf("postgres: %v", err)
-	}
-	t.Cleanup(func() { conn.Close() })
-	if _, err := conn.Exec(`TRUNCATE
-		system.episode_input_versions,
-		system.episode_artifact_refs,
-		system.outbox_events,
-		system.agent_tasks,
-		system.episode_app_events,
-		system.application_event_receipts,
-		system.episodes,
-		system.service_monitor_points,
-		system.service_source_states,
-		system.service_monitor_target_states,
-		system.service_monitor_targets,
-		system.services,
-		cognitive.fault_documents,
-		cognitive.episode_artifacts,
-		cognitive.agent_task_receipts
-		CASCADE`); err != nil {
-		t.Fatal(err)
-	}
+	conn := testdb.Open(t)
 	return New(conn)
 }
 
@@ -90,6 +67,43 @@ func TestHashIgnoresSampleIdentity(t *testing.T) {
 	c, _ := HashInput(changed, nil)
 	if c == a {
 		t.Fatal("status class change must change hash")
+	}
+}
+
+func TestImportedEventRetainsInputHash(t *testing.T) {
+	s := testStore(t)
+	svc, target := newSvc(t, s, 1, 1)
+	ctx := context.Background()
+	observed := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	opened, err := s.ApplyMonitorSample(ctx, sample(svc, target, false, "5xx", observed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, ev := appBody("imported", "DIAGNOSTIC_INFO", "", nil)
+	res, err := s.ApplyAppEvent(ctx, svc, ev, raw)
+	if err != nil || res.Status != 200 {
+		t.Fatalf("prepare event: %+v, %v", res, err)
+	}
+	// PostgreSQL jsonb::text can emit non-lexical key order and exact decimals.
+	// Store the exact payload and input_hash that the offline importer receives.
+	const payload = `{"z": 1.2300, "long_name": 18446744073709551616123}`
+	projection := []MonitorField{{TargetKey: "api", TargetType: "HTTP", Status: StatusAbnormal, StatusClass: "5xx"}}
+	hash, err := HashInput(projection, []AppCanon{{EventKind: ev.EventKind, Payload: json.RawMessage(payload)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE alertflow_system.episode_app_events SET payload=? WHERE episode_id=? AND event_id=?`, payload, opened.EpisodeID, ev.EventID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE alertflow_system.episodes SET input_hash=? WHERE episode_id=?`, hash, opened.EpisodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE alertflow_system.episode_input_versions SET input_hash=? WHERE episode_id=? AND input_version=2`, hash, opened.EpisodeID); err != nil {
+		t.Fatal(err)
+	}
+	repeat, err := s.ApplyMonitorSample(ctx, sample(svc, target, false, "5xx", observed.Add(time.Minute)))
+	if err != nil || repeat.InputVersion != 2 {
+		t.Fatalf("unchanged sample produced version %d, want 2: %v", repeat.InputVersion, err)
 	}
 }
 
@@ -151,14 +165,14 @@ func TestConcurrentSourcesCreateOneEpisode(t *testing.T) {
 		}
 	}
 	var n int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.episodes WHERE service_id=$1`, svc).Scan(&n); err != nil {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.episodes WHERE service_id=?`, svc).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
 		t.Fatalf("episodes = %d", n)
 	}
 	var active int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.episodes WHERE service_id=$1 AND status='ACTIVE'`, svc).Scan(&active); err != nil {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.episodes WHERE service_id=? AND status='ACTIVE'`, svc).Scan(&active); err != nil {
 		t.Fatal(err)
 	}
 	if active != 1 {
@@ -232,7 +246,7 @@ func TestRegionHashAndResolution(t *testing.T) {
 		t.Fatalf("replay %+v", replay.Body)
 	}
 	var events int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.episode_app_events WHERE episode_id=$1`, opened.EpisodeID).Scan(&events); err != nil || events != 1 {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.episode_app_events WHERE episode_id=?`, opened.EpisodeID).Scan(&events); err != nil || events != 1 {
 		t.Fatalf("events=%d %v", events, err)
 	}
 	// 恢复需要连续两次成功。第一次仍是 ABNORMAL，第二次 MONITOR 变为 NORMAL，投影更新一次。
@@ -257,10 +271,20 @@ func TestRegionHashAndResolution(t *testing.T) {
 		t.Fatalf("unknown app must not pend resolution: %+v %v", ep, err)
 	}
 	rev := int64(1)
+	firstRecovery := base.Add(4 * time.Minute)
+	s.Now = func() time.Time { return firstRecovery }
 	rawN, evN := appBody("n1", "HEALTH_STATUS", StatusNormal, &rev)
 	pendingRes, err := s.ApplyAppEvent(ctx, svc, evN, rawN)
 	if err != nil || pendingRes.Body["resolution_pending"] != true {
 		t.Fatalf("pending %+v %v", pendingRes.Body, err)
+	}
+	s.Now = func() time.Time { return firstRecovery.Add(time.Minute) }
+	if _, err := s.ApplyMonitorSample(ctx, sample(svc, target, true, "2xx", s.Now())); err != nil {
+		t.Fatal(err)
+	}
+	var pendingAt time.Time
+	if err := s.DB.QueryRowContext(ctx, `SELECT resolution_pending_at FROM alertflow_system.episodes WHERE episode_id=?`, opened.EpisodeID).Scan(&pendingAt); err != nil || !pendingAt.Equal(firstRecovery) {
+		t.Fatalf("resolution_pending_at = %v, want first recovery %v: %v", pendingAt, firstRecovery, err)
 	}
 	rawD, evD := appBody("d2", "DIAGNOSTIC_INFO", "", nil)
 	closed, err := s.ApplyAppEvent(ctx, svc, evD, rawD)
@@ -279,7 +303,7 @@ func TestRegionHashAndResolution(t *testing.T) {
 			t.Fatalf("expected diagnosis task: %+v", view)
 		}
 		var to, gen int64
-		if err := s.DB.QueryRow(`SELECT input_version_to, execution_generation FROM system.agent_tasks WHERE task_id=$1`, *view.ActiveTaskID).Scan(&to, &gen); err != nil {
+		if err := s.DB.QueryRow(`SELECT input_version_to, execution_generation FROM alertflow_system.agent_tasks WHERE task_id=?`, *view.ActiveTaskID).Scan(&to, &gen); err != nil {
 			t.Fatal(err)
 		}
 		ack, err := s.CompleteTask(ctx, CompleteInput{
@@ -303,24 +327,47 @@ func TestRegionHashAndResolution(t *testing.T) {
 		t.Fatalf("archive without receipt %+v %v", rejected, err)
 	}
 	hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	ok, message, err := s.RegisterFaultDocument(ctx, RegisterFaultDocumentInput{
-		TaskID: *done.ActiveTaskID, EpisodeID: done.EpisodeID, Generation: 1, FDID: fd.String(), ContentHash: hash,
-	})
-	if err != nil || !ok || message != "registered" {
-		t.Fatalf("register %+v %s %v", ok, message, err)
+	indexRevision := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO alertflow_cognitive.fault_documents
+		(fd_id,episode_id,service_id,archived_at,created_at,updated_at) VALUES (?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))`,
+		fd, done.EpisodeID, svc); err != nil {
+		t.Fatal(err)
 	}
-	again, message, err := s.RegisterFaultDocument(ctx, RegisterFaultDocumentInput{
-		TaskID: *done.ActiveTaskID, EpisodeID: done.EpisodeID, Generation: 1, FDID: fd.String(), ContentHash: hash,
-	})
-	if err != nil || !again || message != "duplicate" {
-		t.Fatalf("duplicate register %+v %s %v", again, message, err)
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO alertflow_cognitive.fault_document_revisions
+		(index_revision,fd_id,content_hash,investigation_content,diagnosis_report,search_index,search_text,search_tokens,embedding_model,created_at)
+		VALUES (?,?,?,'','{}','{}','','','test',UTC_TIMESTAMP(6))`, indexRevision, fd, hash); err != nil {
+		t.Fatal(err)
 	}
-	stale, message, err := s.RegisterFaultDocument(ctx, RegisterFaultDocumentInput{
-		TaskID: *done.ActiveTaskID, EpisodeID: done.EpisodeID, Generation: 0, FDID: fd.String(), ContentHash: hash,
-	})
-	if err != nil || stale || message != "stale execution generation" {
-		t.Fatalf("stale generation %+v %s %v", stale, message, err)
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO alertflow_cognitive.fault_index_jobs
+		(task_id,execution_generation,fd_id,index_revision,status,updated_at) VALUES (?,1,?,?,'PENDING',UTC_TIMESTAMP(6))`,
+		*done.ActiveTaskID, fd, indexRevision); err != nil {
+		t.Fatal(err)
 	}
+	checkRegistration := func(in RegisterFaultDocumentInput, want bool, wantMessage string) {
+		t.Helper()
+		ok, msg, err := s.RegisterFaultDocument(ctx, in)
+		if err != nil || ok != want || msg != wantMessage {
+			t.Fatalf("expected %t %q, got %t %q: %v", want, wantMessage, ok, msg, err)
+		}
+	}
+	registration := RegisterFaultDocumentInput{TaskID: *done.ActiveTaskID, EpisodeID: done.EpisodeID,
+		Generation: 1, FDID: fd.String(), ContentHash: hash, IndexRevision: indexRevision}
+	checkRegistration(registration, false, "indexed fault document revision not found")
+	if _, err := s.DB.ExecContext(ctx, `UPDATE alertflow_cognitive.fault_index_jobs SET status='INDEXED' WHERE task_id=? AND execution_generation=1`, *done.ActiveTaskID); err != nil {
+		t.Fatal(err)
+	}
+	wrongRev := registration
+	wrongRev.IndexRevision = hash
+	checkRegistration(wrongRev, false, "indexed fault document revision not found")
+	checkRegistration(registration, true, "registered")
+	checkRegistration(registration, true, "duplicate")
+	checkRegistration(wrongRev, false, "idempotency conflict")
+	wrongFD := registration
+	wrongFD.FDID = uuid.NewString()
+	checkRegistration(wrongFD, false, "idempotency conflict")
+	stale := registration
+	stale.Generation = 0
+	checkRegistration(stale, false, "stale execution generation")
 	archived, err := s.CompleteTask(ctx, CompleteInput{
 		TaskID: *done.ActiveTaskID, EpisodeID: done.EpisodeID, TaskType: TaskArchive,
 		Generation: 1, Outcome: "SUCCEEDED", FDID: fd.String(),
@@ -348,23 +395,31 @@ func TestBatchBoundaryAndFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var tasks int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.agent_tasks WHERE episode_id=$1`, opened.EpisodeID).Scan(&tasks); err != nil || tasks != 1 {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.agent_tasks WHERE episode_id=?`, opened.EpisodeID).Scan(&tasks); err != nil || tasks != 1 {
 		t.Fatalf("tasks=%d %v", tasks, err)
 	}
 	var pending int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM system.episode_input_versions WHERE episode_id=$1 AND queue_status='PENDING'`, opened.EpisodeID).Scan(&pending); err != nil || pending != 1 {
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM alertflow_system.episode_input_versions WHERE episode_id=? AND queue_status='PENDING'`, opened.EpisodeID).Scan(&pending); err != nil || pending != 1 {
 		t.Fatalf("pending=%d %v", pending, err)
 	}
 	ep, _ := s.GetEpisode(ctx, opened.EpisodeID)
-	fail, err := s.CompleteTask(ctx, CompleteInput{
+	failure := CompleteInput{
 		TaskID: *ep.ActiveTaskID, EpisodeID: ep.EpisodeID, TaskType: TaskDiagnosis, Generation: 1,
 		Outcome: "RETRYABLE_FAILURE", ErrorCode: "MODEL", ProcessedInputVersion: 1,
-	})
+	}
+	fail, err := s.CompleteTask(ctx, failure)
 	if err != nil || !fail.Accepted {
 		t.Fatal(fail, err)
 	}
+	if duplicate, err := s.CompleteTask(ctx, failure); err != nil || !duplicate.Accepted {
+		t.Fatal(duplicate, err)
+	}
+	var attempts int
+	if err := s.DB.QueryRow(`SELECT attempt_count FROM alertflow_system.agent_tasks WHERE task_id=?`, failure.TaskID).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("duplicate failure consumed %d attempts: %v", attempts, err)
+	}
 	var processed int64
-	if err := s.DB.QueryRow(`SELECT processed_input_version FROM system.episodes WHERE episode_id=$1`, ep.EpisodeID).Scan(&processed); err != nil || processed != 0 {
+	if err := s.DB.QueryRow(`SELECT processed_input_version FROM alertflow_system.episodes WHERE episode_id=?`, ep.EpisodeID).Scan(&processed); err != nil || processed != 0 {
 		t.Fatalf("processed=%d", processed)
 	}
 	stale, err := s.ReportTaskStarted(ctx, *ep.ActiveTaskID, ep.EpisodeID, 1)
@@ -375,7 +430,7 @@ func TestBatchBoundaryAndFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gen int64
-	if err := s.DB.QueryRow(`SELECT execution_generation FROM system.agent_tasks WHERE task_id=$1`, *ep.ActiveTaskID).Scan(&gen); err != nil || gen != 2 {
+	if err := s.DB.QueryRow(`SELECT execution_generation FROM alertflow_system.agent_tasks WHERE task_id=?`, *ep.ActiveTaskID).Scan(&gen); err != nil || gen != 2 {
 		t.Fatalf("generation=%d", gen)
 	}
 	late, err := s.CompleteTask(ctx, CompleteInput{
@@ -404,6 +459,33 @@ func TestPublishPendingMarksSent(t *testing.T) {
 	}
 }
 
+func TestRecoverOnceReassignsInputHeldByFailedTask(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	svc, target := newSvc(t, s, 1, 1)
+	opened, err := s.ApplyMonitorSample(ctx, sample(svc, target, false, "5xx", time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := s.GetEpisode(ctx, opened.EpisodeID)
+	if err != nil || ep.ActiveTaskID == nil {
+		t.Fatalf("expected diagnosis task: %+v, %v", ep, err)
+	}
+	// Simulate a failed task whose input was still marked ASSIGNED on restart.
+	if _, err := s.DB.ExecContext(ctx, `UPDATE alertflow_system.agent_tasks SET status='FAILED' WHERE task_id=?`, *ep.ActiveTaskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecoverOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var reassigned uuid.UUID
+	if err := s.DB.QueryRowContext(ctx, `SELECT v.assigned_task_id FROM alertflow_system.episode_input_versions v
+		JOIN alertflow_system.agent_tasks t ON t.task_id=v.assigned_task_id
+		WHERE v.episode_id=? AND v.input_version=1 AND v.queue_status='ASSIGNED' AND t.status='PENDING'`, ep.EpisodeID).Scan(&reassigned); err != nil || reassigned == *ep.ActiveTaskID {
+		t.Fatalf("input reassigned to %s, previous task %s: %v", reassigned, *ep.ActiveTaskID, err)
+	}
+}
+
 func TestActiveEpisodeUniqueIndex(t *testing.T) {
 	s := testStore(t)
 	svc, target := newSvc(t, s, 1, 1)
@@ -411,9 +493,9 @@ func TestActiveEpisodeUniqueIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.DB.Exec(`INSERT INTO system.episodes
+	_, err = s.DB.Exec(`INSERT INTO alertflow_system.episodes
 		(episode_id, service_id, status, started_by, started_at, created_at, updated_at)
-		VALUES ($1,$2,'ACTIVE','MONITOR',now(),now(),now())`, uuid.New(), svc)
+		VALUES (?,?,'ACTIVE','MONITOR',now(),now(),now())`, uuid.New(), svc)
 	if err == nil {
 		t.Fatal("second active episode must violate the partial unique index")
 	}

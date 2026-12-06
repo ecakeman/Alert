@@ -1,19 +1,21 @@
 import hashlib
-from datetime import datetime, timezone
+import json
+from datetime import UTC, datetime
 
+from asyncmy.errors import IntegrityError
+
+from alertflow_agent.db import read_json
 from alertflow_agent.textutil import content_hash
 
 
 def _now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _json(value):
-    import psycopg
-
     if value is None:
         return None
-    return psycopg.types.json.Json(value)
+    return json.dumps(value, ensure_ascii=False)
 
 
 async def read_artifact(conn, episode_id: str, artifact_type: str) -> dict | None:
@@ -21,7 +23,7 @@ async def read_artifact(conn, episode_id: str, artifact_type: str) -> dict | Non
         await cur.execute(
             """
             SELECT version, content_type, content_text, content_json, content_hash, execution_generation, updated_by_task_id
-            FROM cognitive.episode_artifacts
+            FROM episode_artifacts
             WHERE episode_id=%s AND artifact_type=%s
             """,
             (episode_id, artifact_type),
@@ -33,7 +35,7 @@ async def read_artifact(conn, episode_id: str, artifact_type: str) -> dict | Non
         "version": row[0],
         "content_type": row[1],
         "content_text": row[2],
-        "content_json": row[3],
+        "content_json": read_json(row[3]),
         "content_hash": row[4],
         "execution_generation": row[5],
         "updated_by_task_id": str(row[6]) if row[6] else None,
@@ -46,22 +48,30 @@ async def write_artifact(conn, episode_id: str, artifact_type: str, content_type
     digest = content_hash(digest_source)
     current = await read_artifact(conn, episode_id, artifact_type)
     now = _now()
-    if current and current["content_hash"] == digest and current["version"] == (expected_version or current["version"]):
+    if current and (expected_version is None or current["version"] == expected_version) and (
+        current["content_hash"] == digest or (content_text is None and current["content_json"] == content_json)
+    ):
         return current
     if current is None:
         version = 1
         if expected_version not in (None, 0):
             raise ValueError("artifact version conflict")
         async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                INSERT INTO cognitive.episode_artifacts
-                (episode_id, artifact_type, version, content_type, content_text, content_json, content_hash,
-                 updated_by_task_id, execution_generation, updated_at)
-                VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s)
-                """,
-                (episode_id, artifact_type, version, content_type, content_text, _json(content_json), digest, task_id, generation, now),
-            )
+            try:
+                await cur.execute(
+                    """
+                    INSERT INTO episode_artifacts
+                    (episode_id, artifact_type, version, content_type, content_text, content_json, content_hash,
+                     updated_by_task_id, execution_generation, updated_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """,
+                    (episode_id, artifact_type, version, content_type, content_text, _json(content_json), digest,
+                     task_id, generation, now),
+                )
+            except IntegrityError as exc:
+                if exc.args[0] == 1062:
+                    raise ValueError("artifact version conflict") from exc
+                raise
     else:
         if expected_version is not None and current["version"] != expected_version:
             raise ValueError("artifact version conflict")
@@ -69,8 +79,8 @@ async def write_artifact(conn, episode_id: str, artifact_type: str, content_type
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                UPDATE cognitive.episode_artifacts
-                SET version=%s, content_type=%s, content_text=%s, content_json=%s::jsonb, content_hash=%s,
+                UPDATE episode_artifacts
+                SET version=%s, content_type=%s, content_text=%s, content_json=%s, content_hash=%s,
                     updated_by_task_id=%s, execution_generation=%s, updated_at=%s
                 WHERE episode_id=%s AND artifact_type=%s AND version=%s
                 """,
@@ -79,7 +89,6 @@ async def write_artifact(conn, episode_id: str, artifact_type: str, content_type
             )
             if cur.rowcount != 1:
                 raise ValueError("artifact version conflict")
-    await conn.commit()
     saved = await read_artifact(conn, episode_id, artifact_type)
     if saved is None:
         raise RuntimeError("artifact write was not visible")

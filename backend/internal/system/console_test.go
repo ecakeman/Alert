@@ -309,13 +309,13 @@ func TestStateFingerprintDrivesInputVersion(t *testing.T) {
 	}
 	var diag string
 	if err := s.DB.QueryRowContext(ctx, `
-		SELECT diagnostic_fields->>'state_fingerprint'
-		FROM system.service_monitor_points ORDER BY point_seq DESC LIMIT 1`).Scan(&diag); err != nil || diag != "fp-b" {
+		SELECT diagnostic_fields->>'$.state_fingerprint'
+		FROM alertflow_system.service_monitor_points ORDER BY point_seq DESC LIMIT 1`).Scan(&diag); err != nil || diag != "fp-b" {
 		t.Fatalf("diagnostic_fields = %q %v", diag, err)
 	}
 	var projection []byte
 	if err := s.DB.QueryRowContext(ctx,
-		`SELECT current_monitor_projection FROM system.episodes WHERE episode_id=$1`, first.EpisodeID).Scan(&projection); err != nil {
+		`SELECT current_monitor_projection FROM alertflow_system.episodes WHERE episode_id=?`, first.EpisodeID).Scan(&projection); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(projection), "fp-b") {

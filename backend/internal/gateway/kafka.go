@@ -141,7 +141,7 @@ func deliver(ctx context.Context, store *system.Store, client agentv1.AgentExecu
 func loadNotices(ctx context.Context, store *system.Store, taskID uuid.UUID) ([]*agentv1.InputVersionNotice, error) {
 	rows, err := store.DB.QueryContext(ctx, `
 		SELECT input_version, input_hash, changed_refs, created_at
-		FROM system.episode_input_versions WHERE assigned_task_id=$1 ORDER BY input_version`, taskID)
+		FROM alertflow_system.episode_input_versions WHERE assigned_task_id=? ORDER BY input_version`, taskID)
 	if err != nil {
 		return nil, err
 	}

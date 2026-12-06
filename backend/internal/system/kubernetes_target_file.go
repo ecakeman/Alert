@@ -111,7 +111,7 @@ func filePositiveInt(v *int, fallback int) int {
 	if v == nil {
 		return fallback
 	}
-	if *v < 1 || *v > math.MaxInt32 { // PostgreSQL INTEGER
+	if *v < 1 || *v > math.MaxInt32 { // MySQL signed INTEGER
 		return -1
 	}
 	return *v

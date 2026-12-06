@@ -1,14 +1,7 @@
 import hashlib
-from datetime import datetime, timezone
+import json
 
-
-def _now():
-    return datetime.now(timezone.utc)
-
-
-def _json(value):
-    import psycopg
-    return psycopg.types.json.Json(value)
+from alertflow_agent.db import read_json, transaction
 
 
 def thread_id_of(task: dict) -> str:
@@ -16,117 +9,97 @@ def thread_id_of(task: dict) -> str:
     return f"{kind}:{task['episode_id']}"
 
 
-def advisory_key(thread_id: str) -> int:
-    return int.from_bytes(hashlib.sha256(thread_id.encode()).digest()[:8], "big", signed=True)
-
-
 async def accept_task(conn, task: dict) -> dict:
-    """按 task_id 幂等接收。更高代次更新接收记录并允许重新执行。"""
-    async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            SELECT execution_generation, status, thread_id FROM cognitive.agent_task_receipts WHERE task_id=%s
-            """,
-            (task["task_id"],),
-        )
-        row = await cur.fetchone()
-        now = _now()
-        thread_id = thread_id_of(task)
-        if row is None:
-            await cur.execute(
-                """
-                INSERT INTO cognitive.agent_task_receipts
-                (task_id, episode_id, task_type, execution_generation, thread_id, status,
-                 input_version_from, input_version_to, final_input_version, accepted_at, callback_state, updated_at)
-                VALUES (%s,%s,%s,%s,%s,'ACCEPTED',%s,%s,%s,%s,'NOT_SENT',%s)
-                """,
-                (task["task_id"], task["episode_id"], task["task_type"], task["execution_generation"], thread_id,
-                 task.get("input_version_from"), task.get("input_version_to"), task.get("final_input_version"), now, now),
-            )
-            await conn.commit()
-            return {"accepted": True, "duplicate": False, "status": "ACCEPTED", "thread_id": thread_id}
-        generation, status, existing_thread = row
-        if generation == task["execution_generation"]:
-            await conn.rollback()
+    thread = thread_id_of(task)
+    incoming = task["execution_generation"]
+    async with transaction(conn), conn.cursor() as cur:
+        # asyncmy's default affected-row mode returns 0 for a duplicate no-op and 1 for an insert.
+        await cur.execute("""
+            INSERT INTO agent_task_receipts
+              (task_id,episode_id,task_type,execution_generation,thread_id,status,input_version_from,
+               input_version_to,final_input_version,accepted_at,callback_state,updated_at)
+            VALUES (%s,%s,%s,%s,%s,'ACCEPTED',%s,%s,%s,UTC_TIMESTAMP(6),'NOT_SENT',UTC_TIMESTAMP(6))
+            ON DUPLICATE KEY UPDATE task_id=agent_task_receipts.task_id
+        """, (task['task_id'], task['episode_id'], task['task_type'], incoming, thread,
+              task.get('input_version_from'), task.get('input_version_to'), task.get('final_input_version')))
+        if cur.rowcount == 1:
+            return {"accepted": True, "duplicate": False, "status": "ACCEPTED", "thread_id": thread}
+        await cur.execute("SELECT execution_generation,status,thread_id FROM agent_task_receipts WHERE task_id=%s FOR UPDATE",
+                          (task['task_id'],))
+        generation, status, existing_thread = await cur.fetchone()
+        if existing_thread != thread or incoming < generation:
+            message = "stale generation" if incoming < generation else "task identity conflict"
+            return {"accepted": False, "duplicate": True, "status": status, "thread_id": existing_thread, "message": message}
+        if incoming == generation:
             return {"accepted": True, "duplicate": True, "status": status, "thread_id": existing_thread}
-        if task["execution_generation"] < generation:
-            await conn.rollback()
-            return {"accepted": False, "duplicate": True, "status": status, "thread_id": existing_thread, "message": "stale generation"}
-        await cur.execute(
-            """
-            UPDATE cognitive.agent_task_receipts
-            SET execution_generation=%s, status='ACCEPTED', callback_state='NOT_SENT', updated_at=%s,
-                input_version_from=%s, input_version_to=%s, final_input_version=%s
-            WHERE task_id=%s
-            """,
-            (task["execution_generation"], now, task.get("input_version_from"), task.get("input_version_to"),
-             task.get("final_input_version"), task["task_id"]),
-        )
-    await conn.commit()
-    return {"accepted": True, "duplicate": False, "status": "ACCEPTED", "thread_id": thread_id}
+        await cur.execute("""
+            UPDATE agent_task_receipts SET execution_generation=%s,status='ACCEPTED',callback_state='NOT_SENT',
+                updated_at=UTC_TIMESTAMP(6),started_at=NULL,completed_at=NULL,result_json=NULL,
+                input_version_from=%s,input_version_to=%s,final_input_version=%s WHERE task_id=%s
+        """, (incoming, task.get('input_version_from'), task.get('input_version_to'),
+              task.get('final_input_version'), task['task_id']))
+    return {"accepted": True, "duplicate": False, "status": "ACCEPTED", "thread_id": thread}
 
 
-async def mark_running(conn, task_id: str):
-    now = _now()
+async def mark_running(conn, task_id: str, generation: int) -> bool:
     async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            UPDATE cognitive.agent_task_receipts
-            SET status='RUNNING', started_at=COALESCE(started_at, %s), updated_at=%s
-            WHERE task_id=%s
-            """,
-            (now, now, task_id),
-        )
-    await conn.commit()
+        await cur.execute("""
+            UPDATE agent_task_receipts SET status='RUNNING',started_at=COALESCE(started_at,UTC_TIMESTAMP(6)),
+              updated_at=UTC_TIMESTAMP(6) WHERE task_id=%s AND execution_generation=%s AND status IN ('ACCEPTED','RUNNING')
+        """, (task_id, generation))
+        return cur.rowcount == 1
 
 
-async def mark_finished(conn, task_id: str, status: str, result: dict, callback_state: str):
-    now = _now()
+async def pending_completion(conn, task_id: str, generation: int) -> dict | None:
     async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            UPDATE cognitive.agent_task_receipts
-            SET status=%s, completed_at=%s, result_json=%s::jsonb, callback_state=%s, updated_at=%s
-            WHERE task_id=%s
-            """,
-            (status, now, _json(result), callback_state, now, task_id),
-        )
-    await conn.commit()
+        await cur.execute("""
+            SELECT result_json FROM agent_task_receipts WHERE task_id=%s AND execution_generation=%s
+                AND status='RUNNING' AND callback_state='SENT'
+        """, (task_id, generation))
+        row = await cur.fetchone()
+        return read_json(row[0]) if row else None
+
+
+async def prepare_completion(conn, task_id: str, generation: int, result: dict) -> bool:
+    # The RUNNING receipt stays recoverable until Go acknowledges this exact outcome.
+    async with conn.cursor() as cur:
+        await cur.execute("""
+            UPDATE agent_task_receipts SET result_json=%s,callback_state='SENT',updated_at=UTC_TIMESTAMP(6)
+            WHERE task_id=%s AND execution_generation=%s AND status='RUNNING' AND callback_state='NOT_SENT'
+        """, (json.dumps(result, ensure_ascii=False), task_id, generation))
+        return cur.rowcount == 1
+
+
+async def mark_finished(conn, task_id: str, generation: int, status: str, result: dict, callback_state: str):
+    async with conn.cursor() as cur:
+        await cur.execute("""
+            UPDATE agent_task_receipts SET status=%s,completed_at=UTC_TIMESTAMP(6),result_json=%s,
+                callback_state=%s,updated_at=UTC_TIMESTAMP(6) WHERE task_id=%s AND execution_generation=%s
+        """, (status, json.dumps(result, ensure_ascii=False), callback_state, task_id, generation))
 
 
 async def unfinished(conn) -> list[dict]:
     async with conn.cursor() as cur:
-        await cur.execute(
-            """
-            SELECT task_id, episode_id, task_type, execution_generation, thread_id,
-                   input_version_from, input_version_to, final_input_version, status
-            FROM cognitive.agent_task_receipts
-            WHERE status IN ('ACCEPTED','RUNNING')
-            ORDER BY accepted_at
-            """
-        )
-        cols = ["task_id", "episode_id", "task_type", "execution_generation", "thread_id",
-                "input_version_from", "input_version_to", "final_input_version", "status"]
-        rows = await cur.fetchall()
-    out = []
-    for row in rows:
-        item = dict(zip(cols, row, strict=True))
-        item["task_id"] = str(item["task_id"])
-        item["episode_id"] = str(item["episode_id"])
-        out.append(item)
-    return out
+        await cur.execute("""
+            SELECT task_id, episode_id, task_type, execution_generation, thread_id, input_version_from,
+                input_version_to, final_input_version, status FROM agent_task_receipts
+            WHERE status IN ('ACCEPTED','RUNNING') ORDER BY accepted_at,task_id
+        """)
+        cols = [column[0] for column in cur.description]
+        return [dict(zip(cols,row,strict=True)) for row in await cur.fetchall()]
 
 
-async def advisory_lock(conn, thread_id: str) -> int:
-    """同一条连接上的会话锁。持锁期间不能把连接交还连接池。"""
-    key = advisory_key(thread_id)
+async def advisory_lock(conn, thread_id: str) -> str:
+    # GET_LOCK belongs to this physical connection and survives COMMIT.
+    key = hashlib.sha256(f"alertflow:{thread_id}".encode()).hexdigest()
     async with conn.cursor() as cur:
-        await cur.execute("SELECT pg_advisory_lock(%s)", (key,))
-        await cur.fetchone()
+        await cur.execute("SELECT GET_LOCK(%s,-1)", (key,))
+        if (await cur.fetchone())[0] != 1:
+            raise RuntimeError("could not acquire Agent thread lock")
     return key
 
 
-async def advisory_unlock(conn, key: int):
+async def advisory_unlock(conn, key: str):
     async with conn.cursor() as cur:
-        await cur.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        await cur.execute("SELECT RELEASE_LOCK(%s)", (key,))
         await cur.fetchone()
