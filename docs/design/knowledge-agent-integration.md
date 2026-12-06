@@ -1,6 +1,6 @@
 # 接入运维知识库
 
-AlertFlow 自带已归档故障检索。需要引用操作手册、值班文档时，可额外启用独立的 Python Knowledge Agent。Compose 的 `knowledge` profile 使用 `ecakeman/rag` 固定提交 `a41981c6265018e5a203e9340b3800686a31a37b` 的源码和依赖。[镜像构建文件](../../deploy/knowledge/Dockerfile)修正一处 PostgreSQL JSONB 参数转换，使检索结果能持久化并返回给调用方；若更新上游后这条 SQL 已变化，构建会停止，提示重新核对。默认演练不需要下载该镜像。
+AlertFlow 自带已归档故障检索。需要引用操作手册、值班文档时，可额外启用独立的 Python Knowledge Agent。Compose 的 `knowledge` profile 以 `ecakeman/rag` 固定提交 `a41981c6265018e5a203e9340b3800686a31a37b` 构建服务。仓库内的存储适配使用 MySQL 保存文档、版本、片段、摄取任务和 A2A 回执，使用 Chroma 检索手册向量，并保留 jieba/BM25 关键词检索。[镜像构建文件](../../deploy/knowledge/Dockerfile)
 
 ## 启动
 
@@ -10,7 +10,9 @@ AlertFlow 自带已归档故障检索。需要引用操作手册、值班文档�
 docker compose -f deploy/docker-compose.yml --profile knowledge up -d --build
 ```
 
-`db-init` 为可选服务建立单独的 `knowledge` 数据库并启用 vector 扩展；上传文件保存在 `knowledge-data`。也可将 `KNOWLEDGE_A2A_URL` 指向独立运行的兼容服务，只启动默认 Compose。若 Knowledge 不可达或返回不完整，诊断报告记录信息缺口，已有现场证据仍然可用。
+MySQL 首次初始化会建立 `alertflow_knowledge` 库及其专用账号 `knowledge_app`。上传文件保存在 `knowledge-data` 卷。配置向量模型时，检索使用手册自己的 Chroma 集合，返回片段前会校验知识空间、当前发布版本和就绪状态。也可将 `KNOWLEDGE_A2A_URL` 指向独立运行的兼容服务。若 Knowledge 不可达或返回不完整，诊断报告记录信息缺口，已有现场证据仍然可用。
+
+已有手册库可在停写后从 PostgreSQL 导入正文、版本、原向量并校验上传文件。恢复时也可用当前版本的片段重建 Chroma 集合。[Knowledge 存储操作手册](../../deploy/knowledge/README.md)
 
 若 Docker 构建器无法直接连接 GitHub，但宿主机可以访问，可在宿主机检出**同一提交**，通过 `ALERTFLOW_KNOWLEDGE_BUILD_CONTEXT` 指定其 `ai/` 目录，然后运行上述 Compose 命令：
 

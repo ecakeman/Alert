@@ -12,7 +12,7 @@ docker compose -f deploy/docker-compose.yml ps
 curl -fsS http://127.0.0.1:18080/readyz
 ```
 
-控制台 `http://127.0.0.1:13000`，Go API `http://127.0.0.1:18080`。这两个端口和演练服务的 `18081` 分别可用 `FRONTEND_PORT`、`API_PORT` 和 `FAULT_PORT` 修改。默认 Compose 启动 PostgreSQL（pgvector）、Kafka 和 Redis；`kafka-init` 创建任务 topic 后正常退出。Kubernetes、真实模型和 Knowledge Agent 都是可选项。
+控制台 `http://127.0.0.1:13000`，Go API `http://127.0.0.1:18080`。这两个端口和演练服务的 `18081` 分别可用 `FRONTEND_PORT`、`API_PORT` 和 `FAULT_PORT` 修改。默认 Compose 启动 MySQL 8.4、Chroma、Kafka 和 Redis。`kafka-init` 创建任务 topic 后正常退出。Kubernetes、真实模型和 Knowledge Agent 都是可选项。
 
 | 调用方 → 接收方 | Compose 中的目的地 | 作用 |
 |---|---|---|
@@ -54,13 +54,16 @@ Go 在事务中保存 Episode、输入版本和待发送事件，再把任务通
 
 诊断任务按输入版本读取证据，写调查记录和诊断报告，并向 Go 登记产物。`APP` 或 `MONITOR` 任一路异常就能启动诊断。只有两路都明确恢复为 `NORMAL`、最终输入已经处理且没有活动诊断任务，Episode 才能进入 `RESOLVED` 并启动归档；归档成功后才是 `ARCHIVED`。看不到新的告警不能代替应用的恢复事件。
 
-业务数据库保存 `system`（服务、状态、任务、产物引用）和 `cognitive`（receipt、产物内容、故障文档）两套数据。LangGraph 的检查点使用独立连接池。停止时 Python 拒绝新任务，等待正在执行的任务，超时后保留未完成 receipt 供下次恢复。Go 为 HTTP 和 gRPC 分别设置最多 10 秒的优雅退出时间。
+`alertflow_system` 保存服务、状态、任务与产物引用。`alertflow_cognitive` 保存回执、产物正文、故障文档和 LangGraph 检查点。检查点使用独立连接池。停止时 Python 拒绝新任务，等待正在执行的任务，超时后保留未完成回执供下次恢复。Go 为 HTTP 和 gRPC 分别设置最多 10 秒的优雅退出时间。
 
 ## 配置
 
 | 变量 | 谁读取 | 用途 |
 |---|---|---|
-| `ALERTFLOW_DATABASE_URL` | Go、Python | 业务 PostgreSQL 连接串 |
+| `ALERTFLOW_DATABASE_URL` | Go | go-sql-driver DSN，默认选 `alertflow_system` 库，启用 `parseTime=true` |
+| `ALERTFLOW_DATABASE_URL` | Python | `mysql://user:password@host:3306/alertflow_cognitive`，供 Agent 业务连接及 LangGraph saver 使用 |
+| `CHROMA_URL` | Python、可选 Knowledge | 私有 Chroma HTTP(S) 服务地址，Compose 内为 `http://chroma:8000` |
+| `CHROMA_HTTP_TIMEOUT_SECONDS` | Python、可选 Knowledge | Chroma 请求超时，默认 10 秒 |
 | `ALERTFLOW_KAFKA_BROKERS`、`ALERTFLOW_KAFKA_TOPIC` | Go | 任务通知；默认 topic 为 `alertflow.agent-task-ready.v1` |
 | `ALERTFLOW_REDIS_URL` | Go | 可选的短期查询缓存 |
 | `ALERTFLOW_AGENT_GRPC_TARGET`、`ALERTFLOW_GRPC_TARGET` | 分别为 Go、Python | 分别指向 `agent:9000` 和 `alertflow:9090`；前者为空时 Go 不分派任务，产物接口返回 `503` |
@@ -81,4 +84,4 @@ Compose 内的 `fault` 服务提供一个可控 HTTP 目标：Go 访问 `http://
 COMPOSE_PROJECT_NAME=alertflow-drill bash deploy/e2e.sh
 ```
 
-脚本会创建服务、故障与产物，默认使用脚本模型；应在独立数据卷和未被其他项目占用的端口上运行。Go 的数据库测试也会清空专用测试库，默认连接 `127.0.0.1:55433/alertflow`，不要将业务数据库映射到该测试端口。
+脚本会创建服务、故障与产物，默认使用脚本模型。请使用独立的 Compose 项目和空闲端口。Go 和 Python 的数据库测试也会写入专用的测试数据库。数据库地址、初始化和测试命令见[存储部署说明](mysql-chroma.md)。

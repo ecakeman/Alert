@@ -1,8 +1,21 @@
 # 本地运行验收
 
-本次验收在 WSL 和 Docker Compose 中进行。Go、Python、Vue、PostgreSQL、Kafka、Redis 和 HTTP 故障服务均实际运行。模型密钥留空，Python 使用 `ScriptedModel`；Kubernetes 仅用模拟 API 验证。这里的结果用于判断项目能否运行、事件能否正确归档、证据能否回查，不衡量模型的诊断质量。
+## 2026-12-06 · MySQL 8.4 + Chroma 1.5.9
 
-## 复现
+在专用 Docker Compose 项目中从空数据卷启动仓库镜像，使用真实 HTTP 故障目标、Kafka、MySQL 和 Chroma。两次运行均使用 `ScriptedModel`。监控恢复后，应用仍为 `UNKNOWN` 时故障保持活动。应用明确上报 `NORMAL` 后完成诊断并归档，故障文档可检索，MySQL 归档回执指向同一发布版本。[复现命令与存储配置](../engineering/mysql-chroma.md)
+
+| 演练 | 归档 Episode | 检索到的故障文档 | 报告核对 |
+|---|---|---|---|
+| 默认 Compose | `07af795b-e8f7-4ca7-b884-94d7a8b52db2` | `503c7b1c-0fdb-5df2-ab27-8ac8d9e67c33` | 5 条判断，5 项证据 |
+| 开启 Knowledge | `c0b1d833-dc6e-4315-8eeb-d420b2587dad` | `8f62413f-5c9b-5917-9fc1-c99115060172` | 7 条判断，7 项证据，含新上传手册的引用 `document:1/1/2` 及原文 |
+
+Go 全量测试、`go vet`、Goose 升降级及 Go/Python MCP 联调通过。主 Agent 通过 54 项测试，覆盖进程重启、回调重放、中文关键词、向量超时和恢复重建。Knowledge 通过 8 项应用与检索回归和 1 项旧库迁移重建测试。手册向量回归使用真实 Chroma 和本地模拟的 embedding HTTP 端点。主库离线导入还验证了高精度事件、原自增水位、检查点恢复和无效归档回滚。[主库迁移](../engineering/mysql-chroma.md) · [手册迁移与回归](../../deploy/knowledge/README.md)
+
+## 2026-11-30 · PostgreSQL 历史记录
+
+以下结果来自此前的 PostgreSQL 版本，原始时间和 Episode ID 保留供回查。该次验收也在 WSL 和 Docker Compose 中使用 `ScriptedModel`。
+
+### 复现
 
 从仓库根目录执行。两条命令各用一个 Compose 项目和一组宿主机端口；演练脚本会写入服务、故障记录和文档，应使用专用项目。
 
@@ -17,7 +30,7 @@ COMPOSE_PROJECT_NAME=alertflow-knowledge-check COMPOSE_PROFILES=knowledge \
 
 端口有占用时换成空闲端口。可选知识服务需要从固定提交获取源码；本机 Docker 构建器直连 GitHub 时遇到 TLS 中断，因此用宿主机取得同一提交，再按[知识服务指南](../design/knowledge-agent-integration.md)设置 `ALERTFLOW_KNOWLEDGE_BUILD_CONTEXT`。
 
-## 本次运行结果
+### 当时的运行结果
 
 下表是最终镜像的两次运行。默认演练的触发采样发生在 `2026-11-30T16:24:44.344836Z`。这些 ID 来自本次数据库；重新运行会生成新的 ID。
 
@@ -33,7 +46,7 @@ COMPOSE_PROJECT_NAME=alertflow-knowledge-check COMPOSE_PROFILES=knowledge \
 
 浏览器中打开默认 Episode，展开「查看判断依据」可看到 HTTP 状态码和上报原文；在「调查记录」第 1 轮可找到表中的失败采样。归档后的时间轴止于本事件的恢复采样。可选知识报告引用的原文含 `inspect checkout timeouts and pool waiters before changing pool size`，与上传的手册一致。
 
-## 检查了什么
+### 检查了什么
 
 | 操作 | 通过条件 |
 |---|---|
@@ -43,7 +56,7 @@ COMPOSE_PROJECT_NAME=alertflow-knowledge-check COMPOSE_PROFILES=knowledge \
 | 从前端查询归档结果 | 两个产物都可读；判断带理由和可展开的原始依据；故障文档可以检索，且只有一条 `READY` 回执 |
 | 开启 Knowledge 并先上传手册 | 至少一条判断引用本次上传文档的 ID、版本、片段 ID 和原文。手册被列为待核对线索 |
 
-## 自动化检查
+### 自动化检查
 
 Go 和 Python 的数据库测试使用独立的 PostgreSQL/pgvector 测试库 `127.0.0.1:55433/alertflow`，会清空该库的数据。以下命令在仓库根目录依次运行，Python 已安装 `agent/` 项目的开发依赖：
 
